@@ -1,0 +1,1415 @@
+using System.Text;
+using System.Text.RegularExpressions;
+using Dalamud.Game.Addon.Lifecycle;
+using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
+using Dalamud.Game.Gui.PartyFinder.Types;
+using Dalamud.Plugin.Services;
+using Dalamud.Utility;
+using FFXIVClientStructs.FFXIV.Client.UI;
+using FFXIVClientStructs.FFXIV.Client.UI.Agent;
+using FFXIVClientStructs.FFXIV.Component.GUI;
+using AdvancedPartyFinder.Core.Models;
+
+namespace AdvancedPartyFinder.Services;
+
+public enum ScanState
+{
+    Idle,
+    OpeningHidden,
+    WaitingForBatch,
+    AdvancingPage,
+    Finishing,
+}
+
+/// <summary>
+/// Passively captures every Party Finder listing via IPartyFinderGui.ReceiveListing,
+/// and supports an on-demand silent multi-page scan with native button clicking + page detection.
+/// </summary>
+public sealed unsafe class PartyFinderScanner : IDisposable
+{
+    private static readonly Regex PageRangeRegex = new(@"^\s*(?<start>\d{1,4})\s*[-–]\s*(?<end>\d{1,4})\s*$", RegexOptions.Compiled);
+    private static readonly Regex PageFractionRegex = new(@"^\s*(?<cur>\d{1,2})\s*/\s*(?<tot>\d{1,2})\s*$", RegexOptions.Compiled);
+    private static readonly Regex BottomCountRegex = new(@"^\s*\d+\s*\(\d+\)\s*$", RegexOptions.Compiled);
+    private static readonly Regex DigitsOnlyRegex = new(@"\d+", RegexOptions.Compiled);
+
+    private readonly IPartyFinderGui partyFinderGui;
+    private readonly IFramework framework;
+    private readonly IGameGui gameGui;
+    private readonly IAddonLifecycle addonLifecycle;
+    private readonly IClientState clientState;
+    private readonly IPluginLog log;
+    private readonly Configuration config;
+
+    private readonly object cacheLock = new();
+    private readonly Dictionary<ulong, RawPfListing> listings = new();
+    private readonly HashSet<int> visitedPageStarts = new();
+
+    private long dataVersion;
+    private long lastListingReceivedUtcTicks;
+    private DateTimeOffset lastScanStartedUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset lastScanFinishedUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset stateEnteredUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset lastAdvancePollUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset lastPruneUtc = DateTimeOffset.UtcNow;
+
+    private volatile int scanState = (int)ScanState.Idle;
+    private bool wasNativeOpenBeforeScan;
+    private bool hiddenOpenedByUs;
+    private int originalCategoryTabIndex = -1;
+    private int pagesScannedThisScan;
+    private int pageAdvanceAttemptsThisScan;
+    private int pageBeforeAdvanceStart;
+    private int listingsReceivedThisPage;
+    private int listingsReceivedThisScan;
+    private int consecutiveStalledAdvances;
+    private bool switchedToOtherTabThisScan;
+    private bool scanningBackward;
+    private bool currentPageAlreadyVisited;
+
+    private ScanState State
+    {
+        get => (ScanState)scanState;
+        set => scanState = (int)value;
+    }
+
+    public bool IsScanning => State != ScanState.Idle;
+    public bool IsHidingNativeWindow { get; private set; }
+    public string StatusText { get; private set; } = "Ready (passive capture active)";
+
+    public DateTimeOffset LastReceiveUtc
+    {
+        get
+        {
+            var ticks = Interlocked.Read(ref lastListingReceivedUtcTicks);
+            return ticks == 0 ? DateTimeOffset.MinValue : new DateTimeOffset(ticks, TimeSpan.Zero);
+        }
+    }
+
+    public int LastScanListingCount { get; private set; }
+    public int LastScanPagesScanned { get; private set; }
+    public int LastScanTotalPages { get; private set; }
+    public long DataVersion => Interlocked.Read(ref dataVersion);
+
+    public int CachedListingCount
+    {
+        get
+        {
+            lock (cacheLock)
+                return listings.Count;
+        }
+    }
+
+    public double CooldownSecondsRemaining
+    {
+        get
+        {
+            if (IsScanning)
+                return 0;
+
+            var minCooldown = Math.Clamp(config.ScanCooldownSeconds, 5, 60);
+            var elapsed = (DateTimeOffset.UtcNow - lastScanFinishedUtc).TotalSeconds;
+            return Math.Max(0, minCooldown - elapsed);
+        }
+    }
+
+    public PartyFinderScanner(
+        IPartyFinderGui partyFinderGui,
+        IFramework framework,
+        IGameGui gameGui,
+        IAddonLifecycle addonLifecycle,
+        IClientState clientState,
+        IPluginLog log,
+        Configuration config)
+    {
+        this.partyFinderGui = partyFinderGui;
+        this.framework = framework;
+        this.gameGui = gameGui;
+        this.addonLifecycle = addonLifecycle;
+        this.clientState = clientState;
+        this.log = log;
+        this.config = config;
+
+        this.partyFinderGui.ReceiveListing += OnReceiveListing;
+        this.framework.Update += OnFrameworkUpdate;
+        this.addonLifecycle.RegisterListener(AddonEvent.PostSetup, "LookingForGroup", OnLookingForGroupLifecycle);
+        this.addonLifecycle.RegisterListener(AddonEvent.PreDraw, "LookingForGroup", OnLookingForGroupLifecycle);
+    }
+
+    public void Dispose()
+    {
+        CancelScan();
+        partyFinderGui.ReceiveListing -= OnReceiveListing;
+        framework.Update -= OnFrameworkUpdate;
+        addonLifecycle.UnregisterListener(AddonEvent.PostSetup, "LookingForGroup", OnLookingForGroupLifecycle);
+        addonLifecycle.UnregisterListener(AddonEvent.PreDraw, "LookingForGroup", OnLookingForGroupLifecycle);
+    }
+
+    public IReadOnlyList<RawPfListing> GetSnapshot()
+    {
+        lock (cacheLock)
+            return listings.Values.ToList();
+    }
+
+    public void ClearCache()
+    {
+        lock (cacheLock)
+            listings.Clear();
+
+        Interlocked.Increment(ref dataVersion);
+        StatusText = "Cache cleared.";
+    }
+
+    public bool TryStartSilentScan()
+    {
+        if (!clientState.IsLoggedIn)
+        {
+            StatusText = "Log in to scan Party Finder.";
+            return false;
+        }
+
+        if (IsScanning)
+        {
+            StatusText = "Scan already in progress...";
+            return false;
+        }
+
+        if (CooldownSecondsRemaining > 0.1)
+        {
+            StatusText = $"Cooldown: wait {CooldownSecondsRemaining:0.0}s before scanning again.";
+            return false;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        lastScanStartedUtc = now;
+        stateEnteredUtc = now;
+        lastAdvancePollUtc = DateTimeOffset.MinValue;
+        visitedPageStarts.Clear();
+        pagesScannedThisScan = 1;
+        pageAdvanceAttemptsThisScan = 0;
+        pageBeforeAdvanceStart = 0;
+        originalCategoryTabIndex = -1;
+        Interlocked.Exchange(ref listingsReceivedThisPage, 0);
+        Interlocked.Exchange(ref listingsReceivedThisScan, 0);
+        consecutiveStalledAdvances = 0;
+        switchedToOtherTabThisScan = false;
+        scanningBackward = false;
+        currentPageAlreadyVisited = false;
+        LastScanTotalPages = 0;
+
+        var addon = GetLookingForGroupAddon();
+        wasNativeOpenBeforeScan = addon != null && addon->IsVisible;
+        hiddenOpenedByUs = !wasNativeOpenBeforeScan;
+        IsHidingNativeWindow = hiddenOpenedByUs && config.SuppressNativePfDuringScan;
+
+        State = ScanState.OpeningHidden;
+        StatusText = "Scanning Party Finder...";
+        log.Debug("Starting PF scan (wasNativeOpen={WasOpen}, suppress={Suppress})", wasNativeOpenBeforeScan, IsHidingNativeWindow);
+
+        try
+        {
+            if (addon != null && wasNativeOpenBeforeScan)
+            {
+                if (config.SwitchToOtherTabDuringScan)
+                {
+                    originalCategoryTabIndex = FindCheckedNonOtherCategoryTabIndex(addon);
+                    switchedToOtherTabThisScan = true;
+                    TrySelectOtherTab(addon);
+                }
+
+                TriggerRefresh(addon);
+                State = ScanState.WaitingForBatch;
+                stateEnteredUtc = now;
+            }
+            else
+            {
+                var agent = AgentLookingForGroup.Instance();
+                if (agent == null)
+                {
+                    CancelScan("AgentLookingForGroup unavailable.");
+                    return false;
+                }
+
+                agent->Show();
+            }
+        }
+        catch (Exception ex)
+        {
+            log.Error(ex, "Failed to initiate Party Finder scan");
+            CancelScan("Scan failed to start; open PF once manually.");
+            return false;
+        }
+
+        return true;
+    }
+
+    public void CancelScan(string? reason = null)
+    {
+        var wasScanning = IsScanning;
+        var addon = GetLookingForGroupAddon();
+        if (hiddenOpenedByUs)
+        {
+            if (addon != null)
+            {
+                try
+                {
+                    addon->Close(true);
+                }
+                catch (Exception ex)
+                {
+                    log.Warning(ex, "Failed to close hidden LookingForGroup addon");
+                }
+            }
+        }
+        else if (wasNativeOpenBeforeScan && addon != null)
+        {
+            RestoreOriginalTabIfNeeded(addon);
+        }
+
+        IsHidingNativeWindow = false;
+        hiddenOpenedByUs = false;
+        wasNativeOpenBeforeScan = false;
+        originalCategoryTabIndex = -1;
+        State = ScanState.Idle;
+        if (wasScanning)
+            lastScanFinishedUtc = DateTimeOffset.UtcNow;
+        if (!string.IsNullOrWhiteSpace(reason))
+            StatusText = reason;
+    }
+
+    public bool TryOpenNativePartyFinder()
+    {
+        try
+        {
+            if (IsScanning)
+                CancelScan();
+
+            var agent = AgentLookingForGroup.Instance();
+            if (agent == null)
+                return false;
+
+            agent->Show();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            log.Warning(ex, "Failed to open native Party Finder");
+            return false;
+        }
+    }
+
+    public bool TryOpenListingInNativePf(ulong listingId)
+    {
+        try
+        {
+            if (IsScanning)
+                CancelScan();
+
+            var agent = AgentLookingForGroup.Instance();
+            if (agent == null)
+                return false;
+
+            if (listingId != 0 && agent->OpenListing(listingId))
+                return true;
+
+            agent->Show();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            log.Warning(ex, "Failed to open listing {ListingId} in native PF", listingId);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Locates the bottom-right Refresh button on LookingForGroup and returns its addon-space bounds.
+    /// </summary>
+    private bool TryFindRefreshButton(
+        AtkUnitBase* addon,
+        out AtkComponentButton* button,
+        out float x,
+        out float y,
+        out float w,
+        out float h,
+        List<CollectedNode>? cachedNodes = null)
+    {
+        button = null;
+        x = 0f;
+        y = 0f;
+        w = 0f;
+        h = 0f;
+
+        if (addon == null)
+            return false;
+
+        var stopAncestor = IsHidingNativeWindow ? addon->RootNode : null;
+        var lfg = (AddonLookingForGroup*)addon;
+        if (lfg->RefreshResultsButton != null && lfg->RefreshResultsButton->OwnerNode != null)
+        {
+            var resNode = &lfg->RefreshResultsButton->OwnerNode->AtkResNode;
+            if (IsEffectivelyVisible(resNode, stopAncestor) &&
+                TryGetNodeAddonBounds(addon, resNode, out x, out y, out w, out h))
+            {
+                button = lfg->RefreshResultsButton;
+                return true;
+            }
+        }
+
+        var nodes = cachedNodes ?? CollectNodes(addon, IsHidingNativeWindow);
+        var hasPage = TryReadPageInfo(addon, out var pageInfo, nodes);
+        TryFindPageArrowButtons(addon, hasPage ? pageInfo : null, out var prevBtn, out var nextBtn, nodes);
+
+        GetRootSize(addon, out var rootW, out var rootH);
+
+        float? countX = null;
+        float? countY = null;
+        if (lfg->ResultsCountTextNode != null && IsEffectivelyVisible(&lfg->ResultsCountTextNode->AtkResNode, stopAncestor))
+        {
+            if (TryGetNodeAddonBounds(addon, &lfg->ResultsCountTextNode->AtkResNode, out var cx, out var cy, out var cw, out var ch))
+            {
+                countX = cx + (cw * 0.5f);
+                countY = cy + (ch * 0.5f);
+            }
+        }
+
+        if (!countX.HasValue)
+        {
+            foreach (var entry in nodes)
+            {
+                if (entry.TextNode == null || !entry.IsVisible || entry.AbsY < rootH - 72f)
+                    continue;
+
+                var txt = entry.TextNode->NodeText.ExtractText().Trim();
+                if (BottomCountRegex.IsMatch(txt))
+                {
+                    countX = entry.CenterX;
+                    countY = entry.CenterY;
+                    break;
+                }
+            }
+        }
+
+        CollectedNode? best = null;
+        var bestScore = float.MaxValue;
+
+        foreach (var entry in nodes)
+        {
+            var btn = entry.Button;
+            if (btn == null || !entry.IsVisible)
+                continue;
+
+            if (btn == prevBtn || btn == nextBtn || btn == lfg->RecruitMembersButton)
+                continue;
+
+            if (entry.AbsY < rootH - 70f || entry.AbsX < rootW * 0.45f)
+                continue;
+
+            if (entry.Width > 56f || entry.Height > 56f)
+                continue;
+
+            float score;
+            if (countX.HasValue && countY.HasValue)
+            {
+                var dx = countX.Value - entry.CenterX;
+                var dy = MathF.Abs(entry.CenterY - countY.Value);
+                if (dx < -40f || dx > 200f || dy > 36f)
+                    continue;
+
+                score = MathF.Abs(dx) + (dy * 2f);
+            }
+            else
+            {
+                score = -entry.AbsX;
+            }
+
+            if (score < bestScore)
+            {
+                bestScore = score;
+                best = entry;
+            }
+        }
+
+        if (best is not { } found)
+            return false;
+
+        button = found.Button;
+        x = found.AbsX;
+        y = found.AbsY;
+        w = found.Width;
+        h = found.Height;
+        return true;
+    }
+
+    /// <summary>
+    /// Logs and returns LookingForGroup UI diagnostics (tabs, page range, native buttons, pill status, events).
+    /// </summary>
+    public string BuildLookingForGroupDiagnostics(string? pillButtonSummary = null)
+    {
+        var sb = new StringBuilder();
+        var addon = GetLookingForGroupAddon();
+        if (addon == null)
+        {
+            const string msg = "[LFG Diag] LookingForGroup addon is not loaded (open Party Finder first).";
+            log.Information(msg);
+            StatusText = "Open native PF first to collect UI diagnostics.";
+            return msg;
+        }
+
+        var lfg = (AddonLookingForGroup*)addon;
+        GetRootSize(addon, out var rootW, out var rootH);
+        sb.AppendLine($"[LFG Diag] Addon ready={addon->IsReady}, visible={addon->IsVisible}, size=({rootW:0.0}x{rootH:0.0}), NodeListCount={addon->UldManager.NodeListCount}/{addon->UldManager.NodeListSize}, CategoryButtons={lfg->CategoryButtons.Length}");
+
+        if (!string.IsNullOrWhiteSpace(pillButtonSummary))
+            sb.AppendLine($"[LFG Diag] AdvPfButton: {pillButtonSummary}");
+
+        for (var i = 0; i < lfg->CategoryButtons.Length; i++)
+        {
+            var radio = lfg->CategoryButtons[i].Value;
+            if (radio == null)
+                continue;
+
+            var txt = radio->ButtonTextNode != null
+                ? radio->ButtonTextNode->NodeText.ExtractText()
+                : "<null>";
+            var cntTxt = i < lfg->CategoryCountTextNodes.Length && lfg->CategoryCountTextNodes[i].Value != null
+                ? lfg->CategoryCountTextNodes[i].Value->NodeText.ExtractText()
+                : "<null>";
+            sb.AppendLine($"[LFG Diag] Tab[{i}] text='{txt}' count='{cntTxt}' checked={radio->AtkComponentButton.IsChecked} enabled={radio->AtkComponentButton.IsEnabled}");
+        }
+
+        if (lfg->CurrentPageTextNode != null)
+            sb.AppendLine($"[LFG Diag] CurrentPageTextNode: '{lfg->CurrentPageTextNode->NodeText.ExtractText()}' vis={lfg->CurrentPageTextNode->IsVisible()}");
+
+        if (lfg->ResultsCountTextNode != null)
+            sb.AppendLine($"[LFG Diag] ResultsCountTextNode: '{lfg->ResultsCountTextNode->NodeText.ExtractText()}' vis={lfg->ResultsCountTextNode->IsVisible()}");
+
+        var nodes = CollectNodes(addon, IsHidingNativeWindow);
+        var hasPage = TryReadPageInfo(addon, out var pageInfo, nodes);
+        if (hasPage)
+            sb.AppendLine($"[LFG Diag] PageInfo parsed: {pageInfo.RangeStart}-{pageInfo.RangeEnd} (estPages={pageInfo.EstimatedTotalPages}, rangeFmt={pageInfo.IsRangeFormat}) left={pageInfo.LeftX:0.0} center=({pageInfo.CenterX:0.0},{pageInfo.CenterY:0.0})");
+        else
+            sb.AppendLine("[LFG Diag] No page range/fraction indicator text node matched.");
+
+        TryFindPageArrowButtons(addon, hasPage ? pageInfo : null, out var prevBtn, out var nextBtn, nodes);
+        sb.AppendLine($"[LFG Diag] PrevButton={DescribeButton(prevBtn)} | NextButton={DescribeButton(nextBtn)}");
+
+        if (TryFindRefreshButton(addon, out var refBtn, out var rx, out var ry, out var rw, out var rh, nodes))
+            sb.AppendLine($"[LFG Diag] RefreshButton={DescribeButton(refBtn)} pos=({rx:0.0},{ry:0.0}) size=({rw:0.0}x{rh:0.0})");
+        else
+            sb.AppendLine("[LFG Diag] RefreshButton not found.");
+
+        foreach (var entry in nodes)
+        {
+            if (entry.TextNode != null && entry.IsVisible)
+            {
+                var txt = entry.TextNode->NodeText.ExtractText();
+                if (!string.IsNullOrWhiteSpace(txt) &&
+                    (txt.Contains('-', StringComparison.Ordinal) ||
+                     txt.Contains('/', StringComparison.Ordinal) ||
+                     txt.Contains('(', StringComparison.Ordinal)))
+                {
+                    sb.AppendLine($"[LFG Diag] TextNode id={entry.Node->NodeId} ({entry.AbsX:0.0},{entry.AbsY:0.0}) {entry.Width:0}x{entry.Height:0} '{txt}'");
+                }
+            }
+
+            if (entry.Button != null && entry.IsVisible)
+            {
+                sb.AppendLine($"[LFG Diag] Button id={entry.Node->NodeId} en={entry.Button->IsEnabled} ({entry.AbsX:0.0},{entry.AbsY:0.0}) {entry.Width:0}x{entry.Height:0} evt=[{DescribeEvents(entry.Button)}]");
+            }
+        }
+
+        var report = sb.ToString();
+        foreach (var line in report.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            log.Information(line);
+
+        StatusText = "Copied LookingForGroup UI diagnostics to clipboard & dalamud.log.";
+        return report;
+    }
+
+    private void OnReceiveListing(IPartyFinderListing listing, IPartyFinderListingEventArgs args)
+    {
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            var id = listing.Id;
+            var homeWorld = listing.HomeWorld.ValueNullable?.Name.ExtractText() ?? string.Empty;
+            var currentWorld = listing.CurrentWorld.ValueNullable?.Name.ExtractText() ?? string.Empty;
+            var isOther = listing.Category == DutyCategory.None;
+
+            lock (cacheLock)
+            {
+                var firstSeen = listings.TryGetValue(id, out var prev) ? prev.FirstSeenUtc : now;
+                listings[id] = new RawPfListing
+                {
+                    ListingId = id,
+                    CreatorName = listing.Name.TextValue,
+                    HomeWorld = homeWorld,
+                    CurrentWorld = string.IsNullOrEmpty(currentWorld) ? homeWorld : currentWorld,
+                    Category = isOther ? "Other" : listing.Category.ToString(),
+                    IsOtherCategory = isOther,
+                    RawDescription = listing.Description.TextValue,
+                    SecondsRemaining = listing.SecondsRemaining,
+                    SlotsAvailable = listing.SlotsAvailable,
+                    SlotsFilled = (byte)Math.Min(byte.MaxValue, listing.SlotsFilled),
+                    FirstSeenUtc = firstSeen,
+                    LastSeenUtc = now,
+                };
+            }
+
+            Interlocked.Exchange(ref lastListingReceivedUtcTicks, now.UtcTicks);
+            if (IsScanning)
+            {
+                Interlocked.Increment(ref listingsReceivedThisPage);
+                Interlocked.Increment(ref listingsReceivedThisScan);
+            }
+
+            Interlocked.Increment(ref dataVersion);
+        }
+        catch (Exception ex)
+        {
+            log.Error(ex, "Error capturing PF listing");
+        }
+    }
+
+    private void OnLookingForGroupLifecycle(AddonEvent type, AddonArgs args)
+    {
+        if (!IsHidingNativeWindow || !hiddenOpenedByUs)
+            return;
+
+        var addon = (AtkUnitBase*)args.Addon.Address;
+        if (addon == null)
+            return;
+
+        addon->IsVisible = false;
+    }
+
+    private void OnFrameworkUpdate(IFramework frameworkArg)
+    {
+        var now = DateTimeOffset.UtcNow;
+
+        // Periodic stale listing cleanup (every 30s)
+        if ((now - lastPruneUtc).TotalSeconds >= 30)
+        {
+            lastPruneUtc = now;
+            PruneStaleListings(now);
+        }
+
+        if (State == ScanState.Idle)
+            return;
+
+        // Hard safety timeout (25s) so multi-page scans cannot block native PF opening for too long
+        if ((now - lastScanStartedUtc).TotalSeconds >= 25)
+        {
+            FinishScan("Scan timed out (partial results kept).");
+            return;
+        }
+
+        if (!clientState.IsLoggedIn)
+        {
+            CancelScan("Scan cancelled (logged out).");
+            return;
+        }
+
+        var addon = GetLookingForGroupAddon();
+
+        switch (State)
+        {
+            case ScanState.OpeningHidden:
+                if (addon != null && addon->IsReady)
+                {
+                    if (IsHidingNativeWindow && hiddenOpenedByUs)
+                        addon->IsVisible = false;
+
+                    var switched = false;
+                    if (config.SwitchToOtherTabDuringScan && !switchedToOtherTabThisScan)
+                    {
+                        switchedToOtherTabThisScan = true;
+                        switched = TrySelectOtherTab(addon);
+                    }
+
+                    stateEnteredUtc = now;
+                    lastAdvancePollUtc = now;
+                    if (switched)
+                    {
+                        Interlocked.Exchange(ref listingsReceivedThisPage, 0);
+                        pageBeforeAdvanceStart = 0;
+                        State = ScanState.AdvancingPage;
+                        StatusText = "Switching to Other tab...";
+                    }
+                    else
+                    {
+                        State = ScanState.WaitingForBatch;
+                        StatusText = "Scanning page 1...";
+                    }
+                }
+                else if ((now - stateEnteredUtc).TotalSeconds >= 4.0)
+                {
+                    FinishScan("LookingForGroup addon did not become ready.");
+                }
+                break;
+
+            case ScanState.WaitingForBatch:
+                if (addon != null && IsHidingNativeWindow && hiddenOpenedByUs)
+                    addon->IsVisible = false;
+
+                var timeInState = (now - stateEnteredUtc).TotalMilliseconds;
+                var lastRecv = LastReceiveUtc;
+                var quietMs = lastRecv == DateTimeOffset.MinValue ? double.MaxValue : (now - lastRecv).TotalMilliseconds;
+                var batchCount = Volatile.Read(ref listingsReceivedThisPage);
+
+                var settled = currentPageAlreadyVisited && scanningBackward
+                    ? (timeInState >= 500 && (batchCount == 0 || quietMs >= 450)) || timeInState >= 1500
+                    : (batchCount > 0 && quietMs >= 600 && timeInState >= 750) || timeInState >= 2800;
+
+                if (!settled)
+                    break;
+
+                List<CollectedNode>? cachedNodes = null;
+                PageIndicatorInfo pageInfo = default;
+                var hasPageInfo = false;
+
+                AtkComponentButton* prevBtn = null;
+                AtkComponentButton* nextBtn = null;
+                if (addon != null)
+                {
+                    hasPageInfo = TryReadPageInfo(addon, out pageInfo);
+                    if (!hasPageInfo)
+                    {
+                        cachedNodes = CollectNodes(addon, IsHidingNativeWindow);
+                        hasPageInfo = TryReadPageInfo(addon, out pageInfo, cachedNodes);
+                    }
+
+                    TryFindPageArrowButtons(addon, hasPageInfo ? pageInfo : null, out prevBtn, out nextBtn, cachedNodes);
+                }
+
+                if (hasPageInfo)
+                {
+                    visitedPageStarts.Add(pageInfo.RangeStart);
+                    pagesScannedThisScan = Math.Max(pagesScannedThisScan, visitedPageStarts.Count);
+
+                    var otherTotal = TryGetOtherTotalCount(addon!);
+                    var estFromCount = otherTotal > 0 ? (otherTotal + 49) / 50 : 0;
+                    var estFromEnd = pageInfo.IsRangeFormat ? (pageInfo.RangeEnd + 49) / 50 : pageInfo.EstimatedTotalPages;
+                    LastScanTotalPages = Math.Max(LastScanTotalPages, Math.Max(estFromCount, Math.Max(estFromEnd, visitedPageStarts.Count)));
+                }
+
+                var maxPages = Math.Clamp(config.MaxPagesPerScan, 1, 20);
+                var advanced = false;
+
+                if (addon != null && consecutiveStalledAdvances < 2 && pageAdvanceAttemptsThisScan < maxPages * 2)
+                {
+                    if (!scanningBackward)
+                    {
+                        var canAdvanceForward = hasPageInfo &&
+                                                nextBtn != null &&
+                                                nextBtn->IsEnabled &&
+                                                (pageInfo.IsRangeFormat || pageInfo.RangeStart < pageInfo.RangeEnd);
+
+                        if (canAdvanceForward &&
+                            visitedPageStarts.Count < maxPages &&
+                            TryClickButtonSafe(addon, nextBtn))
+                        {
+                            advanced = true;
+                        }
+                        else if (hasPageInfo &&
+                                 visitedPageStarts.Count > 0 &&
+                                 visitedPageStarts.Min() > 1 &&
+                                 prevBtn != null &&
+                                 prevBtn->IsEnabled &&
+                                 visitedPageStarts.Count < maxPages &&
+                                 TryClickButtonSafe(addon, prevBtn))
+                        {
+                            scanningBackward = true;
+                            advanced = true;
+                        }
+                    }
+                    else if (hasPageInfo &&
+                             pageInfo.RangeStart > 1 &&
+                             prevBtn != null &&
+                             prevBtn->IsEnabled &&
+                             visitedPageStarts.Count < maxPages &&
+                             TryClickButtonSafe(addon, prevBtn))
+                    {
+                        advanced = true;
+                    }
+                }
+
+                if (advanced)
+                {
+                    pageBeforeAdvanceStart = hasPageInfo ? pageInfo.RangeStart : 0;
+                    pageAdvanceAttemptsThisScan++;
+                    Interlocked.Exchange(ref listingsReceivedThisPage, 0);
+                    currentPageAlreadyVisited = false;
+                    State = ScanState.AdvancingPage;
+                    stateEnteredUtc = now;
+                    lastAdvancePollUtc = now;
+
+                    var totLabel = LastScanTotalPages > 0 ? $"/{LastScanTotalPages}" : string.Empty;
+                    var totalScanCount = Volatile.Read(ref listingsReceivedThisScan);
+                    StatusText = $"Scanning page {pagesScannedThisScan}{totLabel} ({totalScanCount} listings)...";
+                    break;
+                }
+
+                State = ScanState.Finishing;
+                stateEnteredUtc = now;
+                break;
+
+            case ScanState.AdvancingPage:
+                if (addon != null && IsHidingNativeWindow && hiddenOpenedByUs)
+                    addon->IsVisible = false;
+
+                var advMs = (now - stateEnteredUtc).TotalMilliseconds;
+                if (advMs < 450)
+                    break;
+
+                var advBatch = Volatile.Read(ref listingsReceivedThisPage);
+                if (advBatch == 0 && advMs < 1600 && (now - lastAdvancePollUtc).TotalMilliseconds < 100)
+                    break;
+
+                lastAdvancePollUtc = now;
+                PageIndicatorInfo updatedInfo = default;
+                var hasUpdatedInfo = addon != null && TryReadPageInfo(addon, out updatedInfo);
+                var pageChanged = hasUpdatedInfo &&
+                                  pageBeforeAdvanceStart > 0 &&
+                                  updatedInfo.RangeStart != pageBeforeAdvanceStart;
+
+                if (pageChanged || advBatch > 0 || advMs >= 1600)
+                {
+                    if (!pageChanged && advBatch == 0 && pageBeforeAdvanceStart > 0)
+                        consecutiveStalledAdvances++;
+                    else
+                        consecutiveStalledAdvances = 0;
+
+                    currentPageAlreadyVisited = pageChanged && visitedPageStarts.Contains(updatedInfo.RangeStart);
+                    State = ScanState.WaitingForBatch;
+                    stateEnteredUtc = now;
+                }
+                break;
+
+            case ScanState.Finishing:
+                var pageCount = Math.Max(pagesScannedThisScan, visitedPageStarts.Count);
+                LastScanPagesScanned = pageCount;
+                var pageSummary = LastScanTotalPages > 0
+                    ? $"{pageCount}/{Math.Max(pageCount, LastScanTotalPages)} page(s)"
+                    : $"{pageCount} page(s)";
+                var finalCount = Volatile.Read(ref listingsReceivedThisScan);
+                FinishScan($"Scan complete: {finalCount} listings across {pageSummary}.");
+                break;
+        }
+    }
+
+    private void FinishScan(string message)
+    {
+        LastScanListingCount = Volatile.Read(ref listingsReceivedThisScan);
+        LastScanPagesScanned = Math.Max(pagesScannedThisScan, visitedPageStarts.Count);
+
+        var addon = GetLookingForGroupAddon();
+        if (hiddenOpenedByUs)
+        {
+            if (addon != null)
+            {
+                try
+                {
+                    addon->Close(true);
+                }
+                catch (Exception ex)
+                {
+                    log.Warning(ex, "Error closing hidden LookingForGroup addon");
+                }
+            }
+        }
+        else if (wasNativeOpenBeforeScan && addon != null)
+        {
+            RestoreOriginalTabIfNeeded(addon);
+        }
+
+        IsHidingNativeWindow = false;
+        hiddenOpenedByUs = false;
+        wasNativeOpenBeforeScan = false;
+        originalCategoryTabIndex = -1;
+        State = ScanState.Idle;
+        lastScanFinishedUtc = DateTimeOffset.UtcNow;
+        StatusText = message;
+        log.Debug("PF scan finished: {Message}", message);
+    }
+
+    private void PruneStaleListings(DateTimeOffset now)
+    {
+        var maxAgeSeconds = TimeSpan.FromMinutes(Math.Clamp(config.StaleListingMinutes, 2, 120)).TotalSeconds;
+        var removed = 0;
+
+        lock (cacheLock)
+        {
+            var staleIds = listings
+                .Where(kv =>
+                {
+                    var elapsed = (now - kv.Value.LastSeenUtc).TotalSeconds;
+                    return elapsed > maxAgeSeconds ||
+                           (kv.Value.SecondsRemaining > 0 && elapsed > kv.Value.SecondsRemaining + 60);
+                })
+                .Select(kv => kv.Key)
+                .ToList();
+
+            foreach (var id in staleIds)
+            {
+                if (listings.Remove(id))
+                    removed++;
+            }
+        }
+
+        if (removed > 0)
+            Interlocked.Increment(ref dataVersion);
+    }
+
+    private AtkUnitBase* GetLookingForGroupAddon()
+    {
+        var ptr = gameGui.GetAddonByName("LookingForGroup");
+        return ptr.Address == nint.Zero ? null : (AtkUnitBase*)ptr.Address;
+    }
+
+    private const int OtherCategoryTabIndex = 16;
+
+    private int FindCheckedNonOtherCategoryTabIndex(AtkUnitBase* addon)
+    {
+        try
+        {
+            var lfg = (AddonLookingForGroup*)addon;
+            for (var i = 0; i < lfg->CategoryButtons.Length; i++)
+            {
+                var radio = lfg->CategoryButtons[i].Value;
+                if (radio == null || !radio->AtkComponentButton.IsChecked)
+                    continue;
+
+                return i == OtherCategoryTabIndex ? -1 : i;
+            }
+        }
+        catch (Exception ex)
+        {
+            log.Debug(ex, "FindCheckedNonOtherCategoryTabIndex failed");
+        }
+
+        return -1;
+    }
+
+    private void RestoreOriginalTabIfNeeded(AtkUnitBase* addon)
+    {
+        try
+        {
+            if (originalCategoryTabIndex < 0 || !addon->IsVisible)
+                return;
+
+            var lfg = (AddonLookingForGroup*)addon;
+            if (originalCategoryTabIndex >= lfg->CategoryButtons.Length)
+                return;
+
+            var radio = lfg->CategoryButtons[originalCategoryTabIndex].Value;
+            if (radio != null && radio->AtkComponentButton.IsChecked)
+                return;
+
+            if (radio != null && ClickComponentButton(addon, &radio->AtkComponentButton))
+                return;
+
+            var agent = AgentLookingForGroup.Instance();
+            if (agent != null)
+                agent->RequestCategoryListings((byte)originalCategoryTabIndex);
+        }
+        catch (Exception ex)
+        {
+            log.Debug(ex, "RestoreOriginalTabIfNeeded failed");
+        }
+    }
+
+    private void TriggerRefresh(AtkUnitBase* addon)
+    {
+        try
+        {
+            if (TryFindRefreshButton(addon, out var refreshBtn, out _, out _, out _, out _) &&
+                ClickComponentButton(addon, refreshBtn))
+            {
+                log.Debug("Triggered PF refresh via native RefreshResultsButton");
+                return;
+            }
+
+            var agent = AgentLookingForGroup.Instance();
+            if (agent != null && agent->RequestListingsUpdate())
+            {
+                log.Debug("Triggered PF refresh via AgentLookingForGroup.RequestListingsUpdate()");
+                return;
+            }
+
+            log.Debug("TriggerRefresh could not click Refresh button or invoke RequestListingsUpdate");
+        }
+        catch (Exception ex)
+        {
+            log.Debug(ex, "TriggerRefresh failed");
+        }
+    }
+
+    private bool TrySelectOtherTab(AtkUnitBase* addon)
+    {
+        try
+        {
+            var lfg = (AddonLookingForGroup*)addon;
+            var otherIndex = lfg->CategoryButtons.Length > OtherCategoryTabIndex
+                ? OtherCategoryTabIndex
+                : lfg->CategoryButtons.Length - 1;
+
+            if (otherIndex < 0)
+                return false;
+
+            var target = lfg->CategoryButtons[otherIndex].Value;
+            if (target != null)
+            {
+                if (target->AtkComponentButton.IsChecked)
+                    return false; // Already on Other tab
+
+                if (ClickComponentButton(addon, &target->AtkComponentButton))
+                    return true;
+            }
+
+            var agent = AgentLookingForGroup.Instance();
+            return agent != null && agent->RequestCategoryListings((byte)otherIndex);
+        }
+        catch (Exception ex)
+        {
+            log.Debug(ex, "TrySelectOtherTab failed");
+            return false;
+        }
+    }
+
+    private bool TryClickButtonSafe(AtkUnitBase* addon, AtkComponentButton* button)
+    {
+        try
+        {
+            return button != null && button->IsEnabled && ClickComponentButton(addon, button);
+        }
+        catch (Exception ex)
+        {
+            log.Debug(ex, "TryClickButtonSafe failed");
+            return false;
+        }
+    }
+
+    private int TryGetOtherTotalCount(AtkUnitBase* addon)
+    {
+        if (addon == null)
+            return 0;
+
+        try
+        {
+            var lfg = (AddonLookingForGroup*)addon;
+            var targetIdx = lfg->CategoryCountTextNodes.Length > OtherCategoryTabIndex
+                ? OtherCategoryTabIndex
+                : lfg->CategoryCountTextNodes.Length - 1;
+
+            if (targetIdx >= 0 && targetIdx < lfg->CategoryCountTextNodes.Length)
+            {
+                var countNode = lfg->CategoryCountTextNodes[targetIdx].Value;
+                if (countNode != null)
+                {
+                    var raw = countNode->NodeText.ExtractText();
+                    var m = DigitsOnlyRegex.Match(raw);
+                    if (m.Success && int.TryParse(m.Value, out var total) && total > 0)
+                        return total;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            log.Debug(ex, "TryGetOtherTotalCount failed");
+        }
+
+        return 0;
+    }
+
+    private bool TryReadPageInfo(
+        AtkUnitBase* addon,
+        out PageIndicatorInfo info,
+        List<CollectedNode>? cachedNodes = null)
+    {
+        info = default;
+        if (addon == null)
+            return false;
+
+        var otherTotal = TryGetOtherTotalCount(addon);
+        var estimatedFromOther = otherTotal > 0 ? (otherTotal + 49) / 50 : 0;
+        var stopAncestor = IsHidingNativeWindow ? addon->RootNode : null;
+
+        // 1. Primary: direct strongly-typed pointer on AddonLookingForGroup
+        var lfg = (AddonLookingForGroup*)addon;
+        if (lfg->CurrentPageTextNode != null && IsEffectivelyVisible(&lfg->CurrentPageTextNode->AtkResNode, stopAncestor))
+        {
+            var text = lfg->CurrentPageTextNode->NodeText.ExtractText();
+            if (TryParsePageText(
+                    text,
+                    addon,
+                    &lfg->CurrentPageTextNode->AtkResNode,
+                    estimatedFromOther,
+                    out info))
+            {
+                return true;
+            }
+        }
+
+        if (cachedNodes == null)
+            return false;
+
+        // 2. Fallback: scan pre-collected visible text nodes
+        foreach (var entry in cachedNodes)
+        {
+            if (entry.TextNode == null || !entry.IsVisible)
+                continue;
+
+            var text = entry.TextNode->NodeText.ExtractText();
+            if (string.IsNullOrWhiteSpace(text) || text.Length > 16)
+                continue;
+
+            if (TryParsePageMatch(text, estimatedFromOther, entry.AbsX, entry.CenterX, entry.CenterY, out info))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryParsePageText(
+        string text,
+        AtkUnitBase* addon,
+        AtkResNode* node,
+        int estimatedFromOther,
+        out PageIndicatorInfo info)
+    {
+        info = default;
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 16)
+            return false;
+
+        if (!TryGetNodeAddonBounds(addon, node, out var x, out var y, out var w, out var h))
+            return false;
+
+        return TryParsePageMatch(text, estimatedFromOther, x, x + (w * 0.5f), y + (h * 0.5f), out info);
+    }
+
+    private static bool TryParsePageMatch(
+        string text,
+        int estimatedFromOther,
+        float leftX,
+        float centerX,
+        float centerY,
+        out PageIndicatorInfo info)
+    {
+        info = default;
+
+        var rm = PageRangeRegex.Match(text);
+        if (rm.Success &&
+            int.TryParse(rm.Groups["start"].Value, out var start) &&
+            int.TryParse(rm.Groups["end"].Value, out var end) &&
+            start >= 1 && end >= start && end <= 5000)
+        {
+            var est = Math.Max(estimatedFromOther, (end + 49) / 50);
+            info = new PageIndicatorInfo(start, end, est, leftX, centerX, centerY, true);
+            return true;
+        }
+
+        var fm = PageFractionRegex.Match(text);
+        if (fm.Success &&
+            int.TryParse(fm.Groups["cur"].Value, out var cur) &&
+            int.TryParse(fm.Groups["tot"].Value, out var tot) &&
+            cur >= 1 && tot >= cur && tot <= 50)
+        {
+            info = new PageIndicatorInfo(cur, tot, tot, leftX, centerX, centerY, false);
+            return true;
+        }
+
+        return false;
+    }
+
+    private void TryFindPageArrowButtons(
+        AtkUnitBase* addon,
+        PageIndicatorInfo? pageInfo,
+        out AtkComponentButton* prevBtn,
+        out AtkComponentButton* nextBtn,
+        List<CollectedNode>? cachedNodes = null)
+    {
+        prevBtn = null;
+        nextBtn = null;
+
+        if (addon == null)
+            return;
+
+        var stopAncestor = IsHidingNativeWindow ? addon->RootNode : null;
+        var lfg = (AddonLookingForGroup*)addon;
+        if (lfg->PreviousPageButton != null &&
+            lfg->PreviousPageButton->OwnerNode != null &&
+            IsEffectivelyVisible(&lfg->PreviousPageButton->OwnerNode->AtkResNode, stopAncestor))
+        {
+            prevBtn = lfg->PreviousPageButton;
+        }
+
+        if (lfg->NextPageButton != null &&
+            lfg->NextPageButton->OwnerNode != null &&
+            IsEffectivelyVisible(&lfg->NextPageButton->OwnerNode->AtkResNode, stopAncestor))
+        {
+            nextBtn = lfg->NextPageButton;
+        }
+
+        if (prevBtn != null && nextBtn != null)
+            return;
+
+        if (pageInfo is not { } pi)
+            return;
+
+        var nodes = cachedNodes ?? CollectNodes(addon, IsHidingNativeWindow);
+        var candidates = new List<CollectedNode>(4);
+        foreach (var entry in nodes)
+        {
+            if (entry.Button == null || !entry.IsVisible)
+                continue;
+
+            var dxLeft = pi.LeftX - entry.CenterX;
+            var dy = MathF.Abs(entry.CenterY - pi.CenterY);
+
+            if (dxLeft > 2f && dxLeft <= 280f && dy <= 26f)
+                candidates.Add(entry);
+        }
+
+        candidates.Sort((a, b) => b.CenterX.CompareTo(a.CenterX));
+
+        if (nextBtn == null && candidates.Count >= 1)
+            nextBtn = candidates[0].Button;
+
+        if (prevBtn == null && candidates.Count >= 2)
+            prevBtn = candidates[1].Button;
+    }
+
+    private static bool ClickComponentButton(AtkUnitBase* addon, AtkComponentButton* button)
+    {
+        if (addon == null || button == null || !button->IsEnabled)
+            return false;
+
+        var candidate = FindButtonClickEvent(button->OwnerNode != null ? button->OwnerNode->AtkResNode.AtkEventManager.Event : null);
+        if (candidate == null && button->AtkResNode != null)
+            candidate = FindButtonClickEvent(button->AtkResNode->AtkEventManager.Event);
+
+        if (candidate == null)
+            return false;
+
+        var eventData = new AtkEventData();
+        var listener = candidate->Listener != null ? candidate->Listener : &addon->AtkEventListener;
+        listener->ReceiveEvent(candidate->State.EventType, (int)candidate->Param, candidate, &eventData);
+        return true;
+    }
+
+    private static AtkEvent* FindButtonClickEvent(AtkEvent* head)
+    {
+        for (var i = 0; head != null && i < 16; i++, head = head->NextEvent)
+        {
+            if (head->State.EventType == AtkEventType.ButtonClick)
+                return head;
+        }
+
+        return null;
+    }
+
+    private static string DescribeButton(AtkComponentButton* btn)
+    {
+        if (btn == null)
+            return "<null>";
+
+        var id = btn->OwnerNode != null ? btn->OwnerNode->AtkResNode.NodeId : 0u;
+        var vis = btn->OwnerNode != null && IsEffectivelyVisible(&btn->OwnerNode->AtkResNode);
+        return $"id={id} vis={vis} en={btn->IsEnabled} evt=[{DescribeEvents(btn)}]";
+    }
+
+    private static string DescribeEvents(AtkComponentButton* btn)
+    {
+        if (btn == null)
+            return "none";
+
+        var evt = btn->OwnerNode != null ? btn->OwnerNode->AtkResNode.AtkEventManager.Event : null;
+        if (evt == null && btn->AtkResNode != null)
+            evt = btn->AtkResNode->AtkEventManager.Event;
+
+        if (evt == null)
+            return "none";
+
+        var parts = new List<string>(4);
+        for (var i = 0; evt != null && i < 8; i++, evt = evt->NextEvent)
+            parts.Add($"{evt->State.EventType}:{evt->Param}");
+
+        return string.Join(", ", parts);
+    }
+
+    private readonly record struct PageIndicatorInfo(
+        int RangeStart,
+        int RangeEnd,
+        int EstimatedTotalPages,
+        float LeftX,
+        float CenterX,
+        float CenterY,
+        bool IsRangeFormat);
+
+    private readonly struct CollectedNode(
+        AtkResNode* node,
+        AtkTextNode* textNode,
+        AtkComponentButton* button,
+        float absX,
+        float absY,
+        float width,
+        float height,
+        bool isVisible)
+    {
+        public readonly AtkResNode* Node = node;
+        public readonly AtkTextNode* TextNode = textNode;
+        public readonly AtkComponentButton* Button = button;
+        public readonly float AbsX = absX;
+        public readonly float AbsY = absY;
+        public readonly float Width = width;
+        public readonly float Height = height;
+        public readonly float CenterX = absX + (width * 0.5f);
+        public readonly float CenterY = absY + (height * 0.5f);
+        public readonly bool IsVisible = isVisible;
+    }
+
+    private static void GetRootSize(AtkUnitBase* addon, out float width, out float height)
+    {
+        if (addon->RootNode != null && addon->RootNode->Width > 0 && addon->RootNode->Height > 0)
+        {
+            width = addon->RootNode->Width;
+            height = addon->RootNode->Height;
+            return;
+        }
+
+        if (addon->UldManager.RootNodeWidth > 0 && addon->UldManager.RootNodeHeight > 0)
+        {
+            width = addon->UldManager.RootNodeWidth;
+            height = addon->UldManager.RootNodeHeight;
+            return;
+        }
+
+        var scale = addon->Scale <= 0.01f ? 1f : addon->Scale;
+        width = addon->GetScaledWidth(true) / scale;
+        height = addon->GetScaledHeight(true) / scale;
+    }
+
+    private static bool TryGetNodeAddonBounds(
+        AtkUnitBase* addon,
+        AtkResNode* node,
+        out float x,
+        out float y,
+        out float w,
+        out float h)
+    {
+        x = 0f;
+        y = 0f;
+        w = 0f;
+        h = 0f;
+
+        if (addon == null || node == null)
+            return false;
+
+        w = node->Width * node->ScaleX;
+        h = node->Height * node->ScaleY;
+
+        var cur = node;
+        for (var i = 0; i < 32 && cur != null && cur != addon->RootNode; i++)
+        {
+            x += cur->X;
+            y += cur->Y;
+            cur = cur->ParentNode;
+        }
+
+        return true;
+    }
+
+    private static bool IsEffectivelyVisible(AtkResNode* node, AtkResNode* stopAncestor = null)
+    {
+        var cur = node;
+        for (var i = 0; i < 32 && cur != null && cur != stopAncestor; i++)
+        {
+            if (!cur->IsVisible())
+                return false;
+
+            cur = cur->ParentNode;
+        }
+
+        return true;
+    }
+
+    private static List<CollectedNode> CollectNodes(AtkUnitBase* addon, bool ignoreRootVisibility)
+    {
+        var results = new List<CollectedNode>(128);
+        var visited = new HashSet<nint>();
+
+        CollectFromUldManager(&addon->UldManager, addon->RootNode, ignoreRootVisibility, 0f, 0f, 0, visited, results);
+        return results;
+    }
+
+    private static void CollectFromUldManager(
+        AtkUldManager* uld,
+        AtkResNode* stopAncestor,
+        bool ignoreRootVisibility,
+        float originX,
+        float originY,
+        int componentDepth,
+        HashSet<nint> visited,
+        List<CollectedNode> results)
+    {
+        if (uld == null || uld->NodeList == null || uld->NodeListCount == 0)
+            return;
+
+        for (var i = 0; i < uld->NodeListCount; i++)
+        {
+            var cur = uld->NodeList[i];
+            if (cur == null || !visited.Add((nint)cur))
+                continue;
+
+            var absX = originX;
+            var absY = originY;
+            var visible = true;
+
+            var p = cur;
+            for (var hop = 0; hop < 32 && p != null && p != stopAncestor; hop++)
+            {
+                absX += p->X;
+                absY += p->Y;
+                if (!p->IsVisible())
+                    visible = false;
+                p = p->ParentNode;
+            }
+
+            if (stopAncestor != null && !ignoreRootVisibility && !stopAncestor->IsVisible())
+                visible = false;
+
+            var w = cur->Width * cur->ScaleX;
+            var h = cur->Height * cur->ScaleY;
+            var textNode = cur->GetAsAtkTextNode();
+            var button = cur->GetAsAtkComponentButton();
+
+            if (textNode != null || button != null)
+                results.Add(new CollectedNode(cur, textNode, button, absX, absY, w, h, visible));
+
+            if (componentDepth < 3 &&
+                cur->GetAsAtkComponentList() == null &&
+                cur->GetAsAtkComponentListItemRenderer() == null &&
+                cur->GetAsAtkComponentScrollBar() == null)
+            {
+                var compNode = cur->GetAsAtkComponentNode();
+                if (compNode != null)
+                {
+                    var comp = compNode->GetComponent();
+                    if (comp != null && comp->UldManager.NodeList != null && comp->UldManager.NodeListCount > 0)
+                    {
+                        CollectFromUldManager(
+                            &comp->UldManager,
+                            null,
+                            ignoreRootVisibility,
+                            absX,
+                            absY,
+                            componentDepth + 1,
+                            visited,
+                            results);
+                    }
+                }
+            }
+        }
+    }
+}
