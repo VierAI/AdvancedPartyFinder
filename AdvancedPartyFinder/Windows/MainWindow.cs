@@ -817,62 +817,63 @@ public sealed class MainWindow : Window
 
     private void DrawVenueDetailPane(ConsolidatedVenue venue)
     {
-        if (!ImGui.BeginChild("VenueDetailPane", new Vector2(0, 0), true))
-            return;
-
-        if (ImGui.SmallButton("Close##CloseDetail"))
+        var visible = ImGui.BeginChild("VenueDetailPane", new Vector2(0, 0), true);
+        try
         {
-            selectedVenueKey = null;
-            ImGui.EndChild();
-            return;
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Close venue details (or click the selected row again)");
+            if (!visible)
+                return;
 
-        ImGui.SameLine();
-        ImGui.TextColored(new Vector4(1f, 0.92f, 0.60f, 1f), venue.DisplayName);
+            if (ImGui.SmallButton("Close##CloseDetail"))
+            {
+                selectedVenueKey = null;
+                return;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Close venue details (or click the selected row again)");
 
-        if (venue.Address is { } addr)
-        {
             ImGui.SameLine();
-            ImGui.TextColored(new Vector4(0.62f, 0.90f, 1.0f, 1f), $"— {addr.DisplayString}");
-            if (!string.IsNullOrEmpty(addr.DataCenter))
+            ImGui.TextColored(new Vector4(1f, 0.92f, 0.60f, 1f), venue.DisplayName);
+
+            if (venue.Address is { } addr)
             {
                 ImGui.SameLine();
-                ImGui.TextDisabled($"({addr.DataCenter})");
+                ImGui.TextColored(new Vector4(0.62f, 0.90f, 1.0f, 1f), $"— {addr.DisplayString}");
+                if (!string.IsNullOrEmpty(addr.DataCenter))
+                {
+                    ImGui.SameLine();
+                    ImGui.TextDisabled($"({addr.DataCenter})");
+                }
             }
-        }
 
-        if (!string.IsNullOrEmpty(venue.ScheduleHint))
-        {
+            if (!string.IsNullOrEmpty(venue.ScheduleHint))
+            {
+                ImGui.SameLine();
+                ImGui.TextColored(new Vector4(0.85f, 0.80f, 1f, 1f), $"[{venue.ScheduleHint}]");
+            }
+
             ImGui.SameLine();
-            ImGui.TextColored(new Vector4(0.85f, 0.80f, 1f, 1f), $"[{venue.ScheduleHint}]");
-        }
+            var showRaw = config.ShowRawDescriptionToggle;
+            if (ImGui.Checkbox("Raw Text", ref showRaw))
+            {
+                config.ShowRawDescriptionToggle = showRaw;
+                saveConfig();
+            }
 
-        ImGui.SameLine();
-        var showRaw = config.ShowRawDescriptionToggle;
-        if (ImGui.Checkbox("Raw Text", ref showRaw))
-        {
-            config.ShowRawDescriptionToggle = showRaw;
-            saveConfig();
-        }
+            ImGui.SameLine();
+            if (ImGui.SmallButton("Hide Venue"))
+            {
+                config.PermanentlyHiddenVenueKeys.Add(venue.ConsolidationKey);
+                filterOptions.HiddenVenueKeys.Add(venue.ConsolidationKey);
+                filterVersion++;
+                saveConfig();
+                selectedVenueKey = null;
+                return;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Permanently hide this venue (manage hidden venues in Settings)");
 
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Hide Venue"))
-        {
-            config.PermanentlyHiddenVenueKeys.Add(venue.ConsolidationKey);
-            filterOptions.HiddenVenueKeys.Add(venue.ConsolidationKey);
-            filterVersion++;
-            saveConfig();
-            selectedVenueKey = null;
-            ImGui.EndChild();
-            return;
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Permanently hide this venue (manage hidden venues in Settings)");
-
-        ImGui.TextWrapped(config.ShowRawDescriptionToggle
-            ? venue.PrimaryRawDescription
+            ImGui.TextWrapped(config.ShowRawDescriptionToggle
+                ? venue.PrimaryRawDescription
             : venue.PrimaryNormalizedDescription);
 
         if (venue.Address is { IsNavigable: true } navAddr)
@@ -929,10 +930,13 @@ public sealed class MainWindow : Window
                 ImGui.PopID();
             }
 
-            ImGui.EndTable();
+                ImGui.EndTable();
+            }
         }
-
-        ImGui.EndChild();
+        finally
+        {
+            ImGui.EndChild();
+        }
     }
 
     private static string EscapeImGuiLabel(string text) =>
