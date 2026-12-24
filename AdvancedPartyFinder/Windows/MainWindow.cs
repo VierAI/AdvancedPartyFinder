@@ -38,8 +38,16 @@ public sealed class MainWindow : Window
     private string cachedHomeRegion = string.Empty;
     private DateTimeOffset lastHomeRegionCheckUtc = DateTimeOffset.MinValue;
 
+    private sealed record EndedVenueEntry(ConsolidatedVenue Venue, DateTimeOffset EndedUtc);
+
     private IReadOnlyList<ConsolidatedVenue> allVenues = Array.Empty<ConsolidatedVenue>();
     private IReadOnlyList<ConsolidatedVenue> visibleVenues = Array.Empty<ConsolidatedVenue>();
+    private IReadOnlyList<EndedVenueEntry> recentlyEndedVenues = Array.Empty<EndedVenueEntry>();
+    private IReadOnlyList<EndedPfListing> cachedEndedRawSnapshot = Array.Empty<EndedPfListing>();
+    private int cachedTotalRawCount;
+    private int cachedOtherRawCount;
+    private int cachedOtherVenueCount;
+    private bool showRecentlyEnded;
     private IReadOnlyList<string> cachedDcs = Array.Empty<string>();
     private IReadOnlyList<string> cachedWorlds = Array.Empty<string>();
     private string cachedWorldsDcKey = "\u0000";
@@ -49,13 +57,6 @@ public sealed class MainWindow : Window
     private string? pendingConfirmUrl;
     private string? pendingConfirmHost;
     private bool openConfirmUrlPopup;
-
-    private static readonly string[] QuickFilterTags =
-    [
-        "18+", "21+", "NSFW", "SFW", "Gamba", "DJ", "Music", "RP",
-        "Club", "Bar", "Bathhouse", "Lounge", "Cafe", "Festival",
-        "Open Stage", "Giveaways", "Gpose", "Courtesans", "LGBTQ+", "AFK", "24/7",
-    ];
 
     public int ConsolidatedVenueCount => allVenues.Count;
 
@@ -133,15 +134,27 @@ public sealed class MainWindow : Window
                 string.Equals(v.ConsolidationKey, selectedVenueKey, StringComparison.OrdinalIgnoreCase));
 
         var uiScale = ImGuiHelpers.GlobalScale;
+        var hasEnded = recentlyEndedVenues.Count > 0;
+        var endedReserveHeight = !hasEnded
+            ? 0f
+            : (showRecentlyEnded ? 156f * uiScale : 32f * uiScale);
         var detailHeight = selected is not null ? 210f * uiScale : 0f;
-        var tableHeight = Math.Max(160f * uiScale, ImGui.GetContentRegionAvail().Y - detailHeight - (selected is not null ? 8f * uiScale : 0f));
+        var tableHeight = Math.Max(
+            140f * uiScale,
+            ImGui.GetContentRegionAvail().Y - detailHeight - endedReserveHeight - (selected is not null ? 8f * uiScale : 0f));
 
         DrawVenueTable(tableHeight);
 
         if (selected is not null)
         {
             ImGui.Separator();
-            DrawVenueDetailPane(selected);
+            DrawVenueDetailPane(selected, detailHeight);
+        }
+
+        if (hasEnded)
+        {
+            ImGui.Separator();
+            DrawRecentlyEndedSection();
         }
 
         DrawConfirmUrlModal();
@@ -179,6 +192,16 @@ public sealed class MainWindow : Window
             lastConsolidationUtc = now;
 
             var snapshot = scanner.GetSnapshot();
+            cachedEndedRawSnapshot = scanner.GetRecentlyEndedSnapshot();
+            cachedTotalRawCount = snapshot.Count;
+            var otherRaw = 0;
+            for (var i = 0; i < snapshot.Count; i++)
+            {
+                if (snapshot[i].IsOtherCategory)
+                    otherRaw++;
+            }
+            cachedOtherRawCount = otherRaw;
+
             allVenues = VenueConsolidator.ConsolidateCached(
                 snapshot,
                 parseCache,
@@ -186,28 +209,43 @@ public sealed class MainWindow : Window
                 config.BlacklistTerms,
                 preferredRegion: cachedHomeRegion);
 
+            var otherVenues = 0;
+            for (var i = 0; i < allVenues.Count; i++)
+            {
+                if (allVenues[i].IsOtherCategory)
+                    otherVenues++;
+            }
+            cachedOtherVenueCount = otherVenues;
+
             venuesRevision++;
             RebuildFilterMetadataCaches();
+            RebuildRecentlyEndedVenues();
         }
 
         var dcKey = filterOptions.DataCenterFilter ?? string.Empty;
         if (!string.Equals(cachedWorldsDcKey, dcKey, StringComparison.Ordinal))
             RebuildWorldFilterCache(dcKey);
 
-        var timeSortRefreshDue = filterOptions.SortMode == VenueSortMode.TimeRemainingDescending &&
-                                 (now - lastTimeSortRefreshUtc).TotalMilliseconds >= 1000;
+        var timeSortRefreshDue =
+            (filterOptions.SortMode == VenueSortMode.TimeRemainingDescending &&
+             (now - lastTimeSortRefreshUtc).TotalMilliseconds >= 1000) ||
+            (filterOptions.SortMode == VenueSortMode.OpenNowFirst &&
+             (now - lastTimeSortRefreshUtc).TotalSeconds >= 30);
 
         if (venuesRevision != lastFilteredVenuesRevision ||
             currentConfigVer != lastFilteredConfigVersion ||
             filterVersion != lastFilteredFilterVersion ||
             timeSortRefreshDue)
         {
+            var filterChanged = filterVersion != lastFilteredFilterVersion;
             lastFilteredVenuesRevision = venuesRevision;
             lastFilteredConfigVersion = currentConfigVer;
             lastFilteredFilterVersion = filterVersion;
             lastTimeSortRefreshUtc = now;
 
             visibleVenues = VenueConsolidator.FilterAndSort(allVenues, filterOptions, now);
+            if (filterChanged)
+                RebuildRecentlyEndedVenues();
         }
     }
 
@@ -220,9 +258,14 @@ public sealed class MainWindow : Window
             .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        cachedAllTagNames = QuickFilterTags
-            .Concat(config.CustomTags.Where(t => t.Enabled && !string.IsNullOrWhiteSpace(t.TagName)).Select(t => t.TagName.Trim()))
+        cachedAllTagNames = allVenues
+            .SelectMany(v => v.Tags)
+            .Concat(filterOptions.RequiredTags)
+            .Concat(filterOptions.ExcludedTags)
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
         RebuildWorldFilterCache(filterOptions.DataCenterFilter ?? string.Empty);
@@ -317,6 +360,11 @@ public sealed class MainWindow : Window
         {
             scanner.ClearCache();
             parseCache.Clear();
+            recentlyEndedVenues = Array.Empty<EndedVenueEntry>();
+            cachedEndedRawSnapshot = Array.Empty<EndedPfListing>();
+            cachedTotalRawCount = 0;
+            cachedOtherRawCount = 0;
+            cachedOtherVenueCount = 0;
             selectedVenueKey = null;
         }
 
@@ -336,13 +384,14 @@ public sealed class MainWindow : Window
 
     private void DrawStatusStrip()
     {
-        var rawCount = scanner.CachedListingCount;
-        var consolidatedCount = allVenues.Count;
         var shownCount = visibleVenues.Count;
+        var summary = filterOptions.OnlyOtherCategory
+            ? $"Showing {shownCount} of {cachedOtherVenueCount} venues ({cachedOtherRawCount} Other PF listings)"
+            : $"Showing {shownCount} of {allVenues.Count} listings ({cachedTotalRawCount} total PF listings)";
 
         ImGui.TextColored(
             new Vector4(0.75f, 0.85f, 0.95f, 1f),
-            $"Showing {shownCount} of {consolidatedCount} venues ({rawCount} raw PF listings)");
+            summary);
 
         ImGui.SameLine();
         ImGui.TextDisabled($"| {scanner.StatusText}");
@@ -462,6 +511,7 @@ public sealed class MainWindow : Window
         var sortLabel = filterOptions.SortMode switch
         {
             VenueSortMode.MostShouters => "Sort: Most Shouters",
+            VenueSortMode.OpenNowFirst => "Sort: Open Now",
             VenueSortMode.RecentlySeen => "Sort: Recently Seen",
             VenueSortMode.NameAscending => "Sort: Name (A-Z)",
             VenueSortMode.WorldAscending => "Sort: World (A-Z)",
@@ -471,6 +521,7 @@ public sealed class MainWindow : Window
         if (ImGui.BeginCombo("##SortMode", sortLabel))
         {
             DrawSortOption("Most Shouters", VenueSortMode.MostShouters);
+            DrawSortOption("Open Now", VenueSortMode.OpenNowFirst);
             DrawSortOption("Recently Seen", VenueSortMode.RecentlySeen);
             DrawSortOption("Name (A-Z)", VenueSortMode.NameAscending);
             DrawSortOption("World (A-Z)", VenueSortMode.WorldAscending);
@@ -538,6 +589,7 @@ public sealed class MainWindow : Window
             filterOptions.OnlyWithAddress = false;
             filterOptions.OnlyOtherCategory = config.OnlyOtherCategoryByDefault;
             filterOptions.OnlyReachableRegions = config.OnlyReachableRegionsByDefault;
+            RebuildFilterMetadataCaches();
             filterVersion++;
         }
 
@@ -643,15 +695,17 @@ public sealed class MainWindow : Window
             | ImGuiTableFlags.Resizable
             | ImGuiTableFlags.SizingStretchProp;
 
-        if (!ImGui.BeginTable("VenueTable", 5, flags, new Vector2(0, height)))
+        if (!ImGui.BeginTable("VenueTable", 6, flags, new Vector2(0, height)))
             return;
 
         var uiScale = ImGuiHelpers.GlobalScale;
+        var now = DateTimeOffset.UtcNow;
         ImGui.TableSetupScrollFreeze(0, 1);
-        ImGui.TableSetupColumn("Venue", ImGuiTableColumnFlags.WidthStretch, 2.1f);
-        ImGui.TableSetupColumn("Ads", ImGuiTableColumnFlags.WidthFixed, 42f * uiScale);
-        ImGui.TableSetupColumn("Tags", ImGuiTableColumnFlags.WidthStretch, 1.8f);
-        ImGui.TableSetupColumn("Location", ImGuiTableColumnFlags.WidthStretch, 1.4f);
+        ImGui.TableSetupColumn("Venue", ImGuiTableColumnFlags.WidthStretch, 2.0f);
+        ImGui.TableSetupColumn("Ads", ImGuiTableColumnFlags.WidthFixed, 40f * uiScale);
+        ImGui.TableSetupColumn("Time", ImGuiTableColumnFlags.WidthFixed, 114f * uiScale);
+        ImGui.TableSetupColumn("Tags", ImGuiTableColumnFlags.WidthStretch, 1.75f);
+        ImGui.TableSetupColumn("Location", ImGuiTableColumnFlags.WidthStretch, 1.35f);
         ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, 184f * uiScale);
         ImGui.TableHeadersRow();
 
@@ -696,7 +750,11 @@ public sealed class MainWindow : Window
                     else
                         ImGui.TextDisabled("1x");
 
-                    // Column 3: Tags
+                    // Column 3: Event Time (converted to Local Time)
+                    ImGui.TableNextColumn();
+                    DrawScheduleCell(venue.Schedule, now);
+
+                    // Column 4: Tags
                     ImGui.TableNextColumn();
                     DrawCompactTags(venue.Tags);
 
@@ -815,9 +873,9 @@ public sealed class MainWindow : Window
         }
     }
 
-    private void DrawVenueDetailPane(ConsolidatedVenue venue)
+    private void DrawVenueDetailPane(ConsolidatedVenue venue, float height)
     {
-        var visible = ImGui.BeginChild("VenueDetailPane", new Vector2(0, 0), true);
+        var visible = ImGui.BeginChild("VenueDetailPane", new Vector2(0, height), true);
         try
         {
             if (!visible)
@@ -845,10 +903,29 @@ public sealed class MainWindow : Window
                 }
             }
 
-            if (!string.IsNullOrEmpty(venue.ScheduleHint))
+            var detailNow = DateTimeOffset.UtcNow;
+            if (venue.Schedule is { } detailSched)
+            {
+                var schedDisplay = detailSched.FormatForLocalDisplay(detailNow, TimeZoneInfo.Local, config.Use24HourTime);
+                if (schedDisplay.Status != ScheduleStatus.Unknown)
+                {
+                    ImGui.SameLine();
+                    ImGui.TextColored(GetScheduleColor(schedDisplay.Status), $"[{schedDisplay.ShortText}]");
+                    if (ImGui.IsItemHovered() && !string.IsNullOrEmpty(schedDisplay.TooltipText))
+                        ImGui.SetTooltip(schedDisplay.TooltipText);
+                }
+            }
+            else if (!string.IsNullOrEmpty(venue.ScheduleHint))
             {
                 ImGui.SameLine();
                 ImGui.TextColored(new Vector4(0.85f, 0.80f, 1f, 1f), $"[{venue.ScheduleHint}]");
+            }
+
+            var remSec = venue.GetEffectiveMaxSecondsRemaining(detailNow);
+            if (remSec > 0)
+            {
+                ImGui.SameLine();
+                ImGui.TextDisabled($"(ends in {FormatEndsInShort(remSec)})");
             }
 
             ImGui.SameLine();
@@ -900,11 +977,12 @@ public sealed class MainWindow : Window
         ImGui.Spacing();
         ImGui.TextUnformatted($"Consolidated Shouters ({venue.ShouterCount}):");
         var uiScale = ImGuiHelpers.GlobalScale;
-        if (ImGui.BeginTable("ShoutersTable", 4, ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
+        if (ImGui.BeginTable("ShoutersTable", 5, ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
         {
             ImGui.TableSetupColumn("Shouter", ImGuiTableColumnFlags.WidthFixed, 175f * uiScale);
             ImGui.TableSetupColumn("World", ImGuiTableColumnFlags.WidthFixed, 100f * uiScale);
             ImGui.TableSetupColumn("Ad Text", ImGuiTableColumnFlags.WidthStretch);
+            ImGui.TableSetupColumn("Ends", ImGuiTableColumnFlags.WidthFixed, 48f * uiScale);
             ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthFixed, 42f * uiScale);
             ImGui.TableHeadersRow();
 
@@ -924,6 +1002,9 @@ public sealed class MainWindow : Window
                 ImGui.TextWrapped(s.NormalizedDescription);
 
                 ImGui.TableNextColumn();
+                DrawEndsInCell(s.Raw.GetEffectiveSecondsRemaining(detailNow));
+
+                ImGui.TableNextColumn();
                 if (ImGui.SmallButton("PF"))
                     scanner.TryOpenListingInNativePf(s.Raw.ListingId);
 
@@ -936,6 +1017,251 @@ public sealed class MainWindow : Window
         finally
         {
             ImGui.EndChild();
+        }
+    }
+
+    private void RebuildRecentlyEndedVenues()
+    {
+        if (cachedEndedRawSnapshot.Count == 0)
+        {
+            recentlyEndedVenues = Array.Empty<EndedVenueEntry>();
+            return;
+        }
+
+        var endedUtcById = new Dictionary<ulong, DateTimeOffset>(cachedEndedRawSnapshot.Count);
+        var rawList = new List<RawPfListing>(cachedEndedRawSnapshot.Count);
+        for (var i = 0; i < cachedEndedRawSnapshot.Count; i++)
+        {
+            var entry = cachedEndedRawSnapshot[i];
+            if (filterOptions.OnlyOtherCategory && !entry.Listing.IsOtherCategory)
+                continue;
+
+            rawList.Add(entry.Listing);
+            endedUtcById[entry.Listing.ListingId] = entry.EndedUtc;
+        }
+
+        if (rawList.Count == 0)
+        {
+            recentlyEndedVenues = Array.Empty<EndedVenueEntry>();
+            return;
+        }
+
+        var consolidated = VenueConsolidator.ConsolidateCached(
+            rawList,
+            parseCache,
+            config.CustomTags,
+            config.BlacklistTerms,
+            preferredRegion: cachedHomeRegion);
+
+        var activeKeys = new HashSet<string>(
+            allVenues.Select(v => v.ConsolidationKey),
+            StringComparer.OrdinalIgnoreCase);
+
+        var entries = new List<EndedVenueEntry>(consolidated.Count);
+        foreach (var v in consolidated)
+        {
+            if (activeKeys.Contains(v.ConsolidationKey) ||
+                filterOptions.HiddenVenueKeys.Contains(v.ConsolidationKey))
+                continue;
+
+            var maxEnded = DateTimeOffset.MinValue;
+            foreach (var s in v.Shouters)
+            {
+                if (endedUtcById.TryGetValue(s.Raw.ListingId, out var ts) && ts > maxEnded)
+                    maxEnded = ts;
+            }
+
+            if (maxEnded == DateTimeOffset.MinValue)
+                maxEnded = v.LastSeenUtc;
+
+            entries.Add(new EndedVenueEntry(v, maxEnded));
+        }
+
+        entries.Sort((a, b) => b.EndedUtc.CompareTo(a.EndedUtc));
+        recentlyEndedVenues = entries;
+    }
+
+    private void DrawScheduleCell(VenueSchedule? schedule, DateTimeOffset nowUtc)
+    {
+        if (schedule is null)
+        {
+            ImGui.TextDisabled("--");
+            return;
+        }
+
+        var display = schedule.FormatForLocalDisplay(nowUtc, TimeZoneInfo.Local, config.Use24HourTime);
+        if (display.Status == ScheduleStatus.Unknown)
+        {
+            ImGui.TextDisabled("--");
+            return;
+        }
+
+        ImGui.TextColored(GetScheduleColor(display.Status), display.ShortText);
+        if (ImGui.IsItemHovered() && !string.IsNullOrEmpty(display.TooltipText))
+            ImGui.SetTooltip(display.TooltipText);
+    }
+
+    private static Vector4 GetScheduleColor(ScheduleStatus status) => status switch
+    {
+        ScheduleStatus.OpenNow => new Vector4(0.55f, 0.92f, 0.62f, 1f),
+        ScheduleStatus.TodayUpcoming => new Vector4(0.86f, 0.91f, 0.98f, 1f),
+        ScheduleStatus.Future => new Vector4(0.84f, 0.78f, 0.96f, 1f),
+        ScheduleStatus.Unzoned => new Vector4(0.88f, 0.84f, 0.68f, 1f),
+        _ => new Vector4(0.65f, 0.65f, 0.68f, 1f),
+    };
+
+    private static void DrawEndsInCell(int remainingSeconds)
+    {
+        if (remainingSeconds <= 0)
+        {
+            ImGui.TextDisabled("--");
+            return;
+        }
+
+        var text = FormatEndsInShort(remainingSeconds);
+        if (remainingSeconds < 300)
+            ImGui.TextColored(new Vector4(1.0f, 0.56f, 0.36f, 1f), text);
+        else if (remainingSeconds < 900)
+            ImGui.TextColored(new Vector4(0.95f, 0.84f, 0.45f, 1f), text);
+        else
+            ImGui.TextDisabled(text);
+
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip($"PF listing expires in {remainingSeconds / 60}m {remainingSeconds % 60:00}s");
+    }
+
+    private static string FormatEndsInShort(int remainingSeconds)
+    {
+        if (remainingSeconds < 60)
+            return $"{Math.Max(1, remainingSeconds)}s";
+
+        return $"{(remainingSeconds + 30) / 60}m";
+    }
+
+    private void DrawRecentlyEndedSection()
+    {
+        var uiScale = ImGuiHelpers.GlobalScale;
+        var arrow = showRecentlyEnded ? "▼" : "▶";
+        if (ImGui.SmallButton($"{arrow} Recently Ended ({recentlyEndedVenues.Count}) — last 15m###RecentlyEndedToggle"))
+            showRecentlyEnded = !showRecentlyEnded;
+
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Venues whose PF listings expired or disappeared within the last 15 minutes.");
+
+        if (!showRecentlyEnded)
+            return;
+
+        var paneVisible = ImGui.BeginChild("RecentlyEndedPane", new Vector2(0, 120f * uiScale), true);
+        try
+        {
+            if (!paneVisible)
+                return;
+
+            const ImGuiTableFlags endedFlags =
+                ImGuiTableFlags.BordersInnerV
+                | ImGuiTableFlags.RowBg
+                | ImGuiTableFlags.SizingStretchProp;
+
+            if (!ImGui.BeginTable("RecentlyEndedTable", 4, endedFlags))
+                return;
+
+            var now = DateTimeOffset.UtcNow;
+            ImGui.TableSetupColumn("Venue", ImGuiTableColumnFlags.WidthStretch, 2.2f);
+            ImGui.TableSetupColumn("Ended", ImGuiTableColumnFlags.WidthFixed, 74f * uiScale);
+            ImGui.TableSetupColumn("Location", ImGuiTableColumnFlags.WidthStretch, 1.5f);
+            ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, 150f * uiScale);
+            ImGui.TableHeadersRow();
+
+            for (var i = 0; i < recentlyEndedVenues.Count; i++)
+            {
+                var item = recentlyEndedVenues[i];
+                var venue = item.Venue;
+                var agoSec = (int)Math.Max(0, (now - item.EndedUtc).TotalSeconds);
+                var agoText = agoSec < 60 ? "just now" : $"{agoSec / 60}m ago";
+
+                ImGui.PushID(i);
+                ImGui.TableNextRow();
+
+                ImGui.TableNextColumn();
+                ImGui.TextColored(new Vector4(0.82f, 0.82f, 0.86f, 1f), venue.DisplayName);
+                if (ImGui.IsItemHovered())
+                {
+                    ImGui.BeginTooltip();
+                    ImGui.PushTextWrapPos(440f * uiScale);
+                    ImGui.TextUnformatted(venue.PrimaryNormalizedDescription);
+                    ImGui.PopTextWrapPos();
+                    ImGui.EndTooltip();
+                }
+
+                ImGui.TableNextColumn();
+                ImGui.TextDisabled(agoText);
+
+                ImGui.TableNextColumn();
+                if (venue.Address is { } addr)
+                    ImGui.TextColored(new Vector4(0.56f, 0.80f, 0.90f, 1f), addr.DisplayString);
+                else
+                    ImGui.TextDisabled("No address parsed");
+
+                ImGui.TableNextColumn();
+                DrawEndedRowActions(venue);
+
+                ImGui.PopID();
+            }
+
+            ImGui.EndTable();
+        }
+        finally
+        {
+            ImGui.EndChild();
+        }
+    }
+
+    private void DrawEndedRowActions(ConsolidatedVenue venue)
+    {
+        var hasNavAddr = venue.Address is { IsNavigable: true };
+        var homeRegion = filterOptions.PlayerHomeRegion;
+        var targetRegion = venue.PrimaryRegion;
+        var isReachable = WorldCatalog.CanTravelBetweenRegions(homeRegion, targetRegion);
+        var canTravel = hasNavAddr && isReachable;
+
+        ImGui.BeginDisabled(!canTravel);
+        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.16f, 0.52f, 0.32f, 0.85f));
+        if (ImGui.SmallButton("Go"))
+        {
+            if (!config.ConfirmBeforeLifestreamTravel || ImGui.GetIO().KeyCtrl)
+                lifestream.TravelTo(venue.Address!);
+            else
+                lifestream.NotifyCtrlClickRequired();
+        }
+        ImGui.PopStyleColor();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled) && hasNavAddr)
+        {
+            var roomNote = venue.Address!.Room is > 0 ? $" (enter FC Room {venue.Address.Room} inside)" : string.Empty;
+            ImGui.SetTooltip(!isReachable
+                ? $"Unreachable from your Home World region ({homeRegion} -> {targetRegion})"
+                : $"Lifestream travel: {venue.Address.ToLifestreamCommand()}{roomNote}");
+        }
+        ImGui.EndDisabled();
+
+        ImGui.BeginDisabled(!hasNavAddr);
+        ImGui.SameLine(0, 4);
+        if (ImGui.SmallButton("Copy"))
+            lifestream.CopyCommand(venue.Address!, config.LifestreamCommandPrefix);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled) && hasNavAddr)
+        {
+            var formattedCmd = LifestreamBridge.FormatCommand(venue.Address!, config.LifestreamCommandPrefix);
+            var roomNote = venue.Address!.Room is > 0 ? $" (enter FC Room {venue.Address.Room} inside)" : string.Empty;
+            ImGui.SetTooltip($"Copy: {formattedCmd}{roomNote}");
+        }
+        ImGui.EndDisabled();
+
+        if (venue.Urls.Count > 0)
+        {
+            ImGui.SameLine(0, 4);
+            if (ImGui.SmallButton("Web"))
+                OpenUrlSafe(venue.Urls[0]);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip($"Open {venue.Urls[0]}");
         }
     }
 

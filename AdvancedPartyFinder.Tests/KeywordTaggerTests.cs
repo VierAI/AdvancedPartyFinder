@@ -177,4 +177,32 @@ public sealed class KeywordTaggerTests
         TestAssert.False(KeywordTagger.TryValidateCustomRegex("[18+", out _));
         TestAssert.True(KeywordTagger.TryValidateCustomRegex(@"\bcustom\b", out _));
     }
+
+    [Fact]
+    public void DetectsNonLetterBoundedSfwAndNPunctSfwWithoutOpenSfwFalsePositive()
+    {
+        // Words ending in 'n' before space + SFW must ONLY match SFW, never NSFW
+        var openSfwTags = KeywordTagger.ExtractTags("Open SFW cozy tavern | RP n SFW | an SFW cafe", "Open SFW cozy tavern | RP n SFW | an SFW cafe");
+        TestAssert.Contains("SFW", openSfwTags);
+        TestAssert.False(openSfwTags.Contains("NSFW"), "'Open SFW' / 'RP n SFW' must not trigger NSFW.");
+
+        // SFW glued to non-letters/digits (+SFW, 18+SFW, 24/7SFW) matches SFW only
+        var gluedSfwTags = KeywordTagger.ExtractTags("18+SFW 24/7SFW +SFW lounge", "18+SFW 24/7SFW +SFW lounge");
+        TestAssert.Contains("SFW", gluedSfwTags);
+        TestAssert.False(gluedSfwTags.Contains("NSFW"));
+
+        // Pure NSFW / 18+NSFW matches NSFW only (never SFW)
+        var pureNsfwTags = KeywordTagger.ExtractTags("18+NSFW nightclub", "18+NSFW nightclub");
+        TestAssert.Contains("NSFW", pureNsfwTags);
+        TestAssert.False(pureNsfwTags.Contains("SFW"));
+
+        // N/SFW, N-SFW, (N)SFW, and separate "SFW / NSFW" match both tags offered
+        var slashBoth = KeywordTagger.ExtractTags("24/7 N-SFW hangout", "24/7 N-SFW hangout");
+        TestAssert.Contains("NSFW", slashBoth);
+        TestAssert.Contains("SFW", slashBoth);
+
+        var parenBoth = KeywordTagger.ExtractTags("Chill (N)SFW lounge", "Chill (N)SFW lounge");
+        TestAssert.Contains("NSFW", parenBoth);
+        TestAssert.Contains("SFW", parenBoth);
+    }
 }

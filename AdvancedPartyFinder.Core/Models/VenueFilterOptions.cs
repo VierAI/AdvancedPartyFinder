@@ -3,6 +3,7 @@ namespace AdvancedPartyFinder.Core.Models;
 public enum VenueSortMode
 {
     MostShouters,
+    OpenNowFirst,
     RecentlySeen,
     NameAscending,
     WorldAscending,

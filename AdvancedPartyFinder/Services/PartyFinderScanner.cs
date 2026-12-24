@@ -40,8 +40,12 @@ public sealed unsafe class PartyFinderScanner : IDisposable
     private readonly IPluginLog log;
     private readonly Configuration config;
 
+    private const double RecentlyEndedRetentionSeconds = 15 * 60;
+
     private readonly object cacheLock = new();
     private readonly Dictionary<ulong, RawPfListing> listings = new();
+    private readonly Dictionary<ulong, EndedPfListing> recentlyEnded = new();
+    private readonly HashSet<ulong> seenOtherIdsThisScan = new();
     private readonly HashSet<int> visitedPageStarts = new();
 
     private long dataVersion;
@@ -65,6 +69,7 @@ public sealed unsafe class PartyFinderScanner : IDisposable
     private bool switchedToOtherTabThisScan;
     private bool scanningBackward;
     private bool currentPageAlreadyVisited;
+    private bool refreshRetryAttemptedThisPage;
 
     private ScanState State
     {
@@ -150,10 +155,20 @@ public sealed unsafe class PartyFinderScanner : IDisposable
             return listings.Values.ToList();
     }
 
+    public IReadOnlyList<EndedPfListing> GetRecentlyEndedSnapshot()
+    {
+        lock (cacheLock)
+            return recentlyEnded.Values.ToList();
+    }
+
     public void ClearCache()
     {
         lock (cacheLock)
+        {
             listings.Clear();
+            recentlyEnded.Clear();
+            seenOtherIdsThisScan.Clear();
+        }
 
         Interlocked.Increment(ref dataVersion);
         StatusText = "Cache cleared.";
@@ -184,6 +199,8 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         stateEnteredUtc = now;
         lastAdvancePollUtc = DateTimeOffset.MinValue;
         visitedPageStarts.Clear();
+        lock (cacheLock)
+            seenOtherIdsThisScan.Clear();
         pagesScannedThisScan = 1;
         pageAdvanceAttemptsThisScan = 0;
         pageBeforeAdvanceStart = 0;
@@ -194,6 +211,7 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         switchedToOtherTabThisScan = false;
         scanningBackward = false;
         currentPageAlreadyVisited = false;
+        refreshRetryAttemptedThisPage = false;
         LastScanTotalPages = 0;
 
         var addon = GetLookingForGroupAddon();
@@ -209,16 +227,27 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         {
             if (addon != null && wasNativeOpenBeforeScan)
             {
+                var switched = false;
                 if (config.SwitchToOtherTabDuringScan)
                 {
                     originalCategoryTabIndex = FindCheckedNonOtherCategoryTabIndex(addon);
                     switchedToOtherTabThisScan = true;
-                    TrySelectOtherTab(addon);
+                    switched = TrySelectOtherTab(addon);
                 }
 
-                TriggerRefresh(addon);
-                State = ScanState.WaitingForBatch;
                 stateEnteredUtc = now;
+                lastAdvancePollUtc = now;
+                if (switched)
+                {
+                    State = ScanState.AdvancingPage;
+                    StatusText = "Switching to Other tab...";
+                }
+                else
+                {
+                    TriggerRefresh(addon, preferAgent: true);
+                    State = ScanState.WaitingForBatch;
+                    StatusText = "Scanning page 1...";
+                }
             }
             else
             {
@@ -538,6 +567,10 @@ public sealed unsafe class PartyFinderScanner : IDisposable
 
             lock (cacheLock)
             {
+                recentlyEnded.Remove(id);
+                if (IsScanning && isOther)
+                    seenOtherIdsThisScan.Add(id);
+
                 var firstSeen = listings.TryGetValue(id, out var prev) ? prev.FirstSeenUtc : now;
                 listings[id] = new RawPfListing
                 {
@@ -587,8 +620,8 @@ public sealed unsafe class PartyFinderScanner : IDisposable
     {
         var now = DateTimeOffset.UtcNow;
 
-        // Periodic stale listing cleanup (every 30s)
-        if ((now - lastPruneUtc).TotalSeconds >= 30)
+        // Periodic stale & timer-expired listing cleanup (every 5s so 0:00 timers move promptly to Recently Ended)
+        if ((now - lastPruneUtc).TotalSeconds >= 5)
         {
             lastPruneUtc = now;
             PruneStaleListings(now);
@@ -657,9 +690,20 @@ public sealed unsafe class PartyFinderScanner : IDisposable
                 var quietMs = lastRecv == DateTimeOffset.MinValue ? double.MaxValue : (now - lastRecv).TotalMilliseconds;
                 var batchCount = Volatile.Read(ref listingsReceivedThisPage);
 
+                if (wasNativeOpenBeforeScan &&
+                    batchCount == 0 &&
+                    !refreshRetryAttemptedThisPage &&
+                    timeInState >= 1400 &&
+                    addon != null)
+                {
+                    refreshRetryAttemptedThisPage = true;
+                    TriggerRefresh(addon, preferAgent: false);
+                }
+
+                var maxBatchWaitMs = refreshRetryAttemptedThisPage ? 3200 : 2800;
                 var settled = currentPageAlreadyVisited && scanningBackward
                     ? (timeInState >= 500 && (batchCount == 0 || quietMs >= 450)) || timeInState >= 1500
-                    : (batchCount > 0 && quietMs >= 600 && timeInState >= 750) || timeInState >= 2800;
+                    : (batchCount > 0 && quietMs >= 600 && timeInState >= 750) || timeInState >= maxBatchWaitMs;
 
                 if (!settled)
                     break;
@@ -740,6 +784,7 @@ public sealed unsafe class PartyFinderScanner : IDisposable
                     pageAdvanceAttemptsThisScan++;
                     Interlocked.Exchange(ref listingsReceivedThisPage, 0);
                     currentPageAlreadyVisited = false;
+                    refreshRetryAttemptedThisPage = false;
                     State = ScanState.AdvancingPage;
                     stateEnteredUtc = now;
                     lastAdvancePollUtc = now;
@@ -793,15 +838,23 @@ public sealed unsafe class PartyFinderScanner : IDisposable
                     ? $"{pageCount}/{Math.Max(pageCount, LastScanTotalPages)} page(s)"
                     : $"{pageCount} page(s)";
                 var finalCount = Volatile.Read(ref listingsReceivedThisScan);
-                FinishScan($"Scan complete: {finalCount} listings across {pageSummary}.");
+                var isCleanFullOtherSweep = config.SwitchToOtherTabDuringScan &&
+                                            consecutiveStalledAdvances < 2 &&
+                                            finalCount > 0 &&
+                                            (LastScanTotalPages == 0 || pageCount >= LastScanTotalPages);
+                FinishScan($"Scan complete: {finalCount} listings across {pageSummary}.", pruneVanishedOther: isCleanFullOtherSweep);
                 break;
         }
     }
 
-    private void FinishScan(string message)
+    private void FinishScan(string message, bool pruneVanishedOther = false)
     {
+        var now = DateTimeOffset.UtcNow;
         LastScanListingCount = Volatile.Read(ref listingsReceivedThisScan);
         LastScanPagesScanned = Math.Max(pagesScannedThisScan, visitedPageStarts.Count);
+
+        if (pruneVanishedOther)
+            MoveVanishedOtherListingsToRecentlyEnded(now);
 
         var addon = GetLookingForGroupAddon();
         if (hiddenOpenedByUs)
@@ -833,32 +886,93 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         log.Debug("PF scan finished: {Message}", message);
     }
 
+    private void MoveVanishedOtherListingsToRecentlyEnded(DateTimeOffset now)
+    {
+        var moved = 0;
+        lock (cacheLock)
+        {
+            if (seenOtherIdsThisScan.Count == 0)
+                return;
+
+            var vanishedIds = new List<ulong>();
+            foreach (var kv in listings)
+            {
+                if (kv.Value.IsOtherCategory && !seenOtherIdsThisScan.Contains(kv.Key))
+                    vanishedIds.Add(kv.Key);
+            }
+
+            foreach (var id in vanishedIds)
+            {
+                if (listings.Remove(id, out var removedListing))
+                {
+                    recentlyEnded[id] = new EndedPfListing(removedListing, now);
+                    moved++;
+                }
+            }
+
+            PruneRecentlyEndedNoLock(now);
+        }
+
+        if (moved > 0)
+        {
+            Interlocked.Increment(ref dataVersion);
+            log.Debug("Moved {Count} vanished Other PF listings into Recently Ended", moved);
+        }
+    }
+
     private void PruneStaleListings(DateTimeOffset now)
     {
         var maxAgeSeconds = TimeSpan.FromMinutes(Math.Clamp(config.StaleListingMinutes, 2, 120)).TotalSeconds;
-        var removed = 0;
+        var changed = false;
 
         lock (cacheLock)
         {
-            var staleIds = listings
-                .Where(kv =>
-                {
-                    var elapsed = (now - kv.Value.LastSeenUtc).TotalSeconds;
-                    return elapsed > maxAgeSeconds ||
-                           (kv.Value.SecondsRemaining > 0 && elapsed > kv.Value.SecondsRemaining + 60);
-                })
-                .Select(kv => kv.Key)
-                .ToList();
-
-            foreach (var id in staleIds)
+            var expiredIds = new List<ulong>();
+            foreach (var kv in listings)
             {
-                if (listings.Remove(id))
-                    removed++;
+                var elapsed = (now - kv.Value.LastSeenUtc).TotalSeconds;
+                // Keep active listings until their in-game countdown reaches 0 (or vanished in a full scan);
+                // only fall back to StaleListingMinutes when SecondsRemaining is 0.
+                var expired = kv.Value.SecondsRemaining > 0
+                    ? (elapsed >= kv.Value.SecondsRemaining || elapsed > 3900)
+                    : elapsed > maxAgeSeconds;
+                if (expired)
+                    expiredIds.Add(kv.Key);
             }
+
+            foreach (var id in expiredIds)
+            {
+                if (listings.Remove(id, out var removedListing))
+                {
+                    recentlyEnded[id] = new EndedPfListing(removedListing, now);
+                    changed = true;
+                }
+            }
+
+            if (PruneRecentlyEndedNoLock(now))
+                changed = true;
         }
 
-        if (removed > 0)
+        if (changed)
             Interlocked.Increment(ref dataVersion);
+    }
+
+    private bool PruneRecentlyEndedNoLock(DateTimeOffset now)
+    {
+        if (recentlyEnded.Count == 0)
+            return false;
+
+        var expiredEnded = new List<ulong>();
+        foreach (var kv in recentlyEnded)
+        {
+            if ((now - kv.Value.EndedUtc).TotalSeconds > RecentlyEndedRetentionSeconds)
+                expiredEnded.Add(kv.Key);
+        }
+
+        foreach (var id in expiredEnded)
+            recentlyEnded.Remove(id);
+
+        return expiredEnded.Count > 0;
     }
 
     private AtkUnitBase* GetLookingForGroupAddon()
@@ -919,29 +1033,44 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         }
     }
 
-    private void TriggerRefresh(AtkUnitBase* addon)
+    private bool TriggerRefresh(AtkUnitBase* addon, bool preferAgent = true)
     {
         try
         {
+            if (preferAgent)
+            {
+                var agent = AgentLookingForGroup.Instance();
+                if (agent != null && agent->RequestListingsUpdate())
+                {
+                    log.Debug("Triggered PF refresh via AgentLookingForGroup.RequestListingsUpdate()");
+                    return true;
+                }
+            }
+
             if (TryFindRefreshButton(addon, out var refreshBtn, out _, out _, out _, out _) &&
                 ClickComponentButton(addon, refreshBtn))
             {
                 log.Debug("Triggered PF refresh via native RefreshResultsButton");
-                return;
+                return true;
             }
 
-            var agent = AgentLookingForGroup.Instance();
-            if (agent != null && agent->RequestListingsUpdate())
+            if (!preferAgent)
             {
-                log.Debug("Triggered PF refresh via AgentLookingForGroup.RequestListingsUpdate()");
-                return;
+                var agent = AgentLookingForGroup.Instance();
+                if (agent != null && agent->RequestListingsUpdate())
+                {
+                    log.Debug("Triggered PF refresh via AgentLookingForGroup.RequestListingsUpdate() fallback");
+                    return true;
+                }
             }
 
-            log.Debug("TriggerRefresh could not click Refresh button or invoke RequestListingsUpdate");
+            log.Debug("TriggerRefresh could not invoke RequestListingsUpdate or click RefreshResultsButton");
+            return false;
         }
         catch (Exception ex)
         {
             log.Debug(ex, "TriggerRefresh failed");
+            return false;
         }
     }
 

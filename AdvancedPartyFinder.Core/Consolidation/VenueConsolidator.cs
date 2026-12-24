@@ -91,7 +91,8 @@ public static class VenueConsolidator
         var address = LocationParser.Parse(norm.NormalizedText, fallbackWorld, preferredRegion);
         var tags = KeywordTagger.ExtractTags(norm.NormalizedText, raw.RawDescription, customRules);
         var urls = KeywordTagger.ExtractUrls(norm.NormalizedText);
-        var schedule = KeywordTagger.ExtractScheduleHint(norm.NormalizedText);
+        var parsedSchedule = ScheduleParser.Parse(norm.NormalizedText);
+        var scheduleHint = parsedSchedule?.RawText ?? KeywordTagger.ExtractScheduleHint(norm.NormalizedText);
         var name = VenueNameExtractor.Extract(norm, urls, address, raw.CreatorName);
 
         return new ParsedListing
@@ -102,7 +103,8 @@ public static class VenueConsolidator
             Address = address,
             Tags = tags,
             Urls = urls,
-            ScheduleHint = schedule,
+            ScheduleHint = scheduleHint,
+            Schedule = parsedSchedule,
             HasBoxedText = norm.HadStylizedOrBoxedText,
         };
     }
@@ -456,6 +458,12 @@ public static class VenueConsolidator
                 .ThenByDescending(v => v.LastSeenUtc)
                 .ThenBy(v => v.DisplayName, StringComparer.OrdinalIgnoreCase)
                 .ToList(),
+            VenueSortMode.OpenNowFirst => filtered
+                .OrderBy(v => v.Schedule?.GetSortRank(now) ?? 4)
+                .ThenBy(v => v.Schedule?.StartUtc ?? DateTimeOffset.MaxValue)
+                .ThenByDescending(v => v.ShouterCount)
+                .ThenBy(v => v.DisplayName, StringComparer.OrdinalIgnoreCase)
+                .ToList(),
             VenueSortMode.RecentlySeen => filtered
                 .OrderByDescending(v => v.LastSeenUtc)
                 .ThenByDescending(v => v.ShouterCount)
@@ -499,9 +507,14 @@ public static class VenueConsolidator
 
         var mergedUrls = RankMergedUrls(group, primary);
 
-        var bestSchedule = group
-            .Select(x => x.ScheduleHint)
-            .FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
+        var bestParsedSchedule = group
+            .Select(x => x.Schedule)
+            .Where(s => s is not null)
+            .OrderByDescending(s => s!.RichnessScore)
+            .FirstOrDefault();
+
+        var bestSchedule = bestParsedSchedule?.RawText
+            ?? group.Select(x => x.ScheduleHint).FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
 
         var bestName = SelectBestDisplayName(group);
 
@@ -561,6 +574,7 @@ public static class VenueConsolidator
             Tags = mergedTags,
             Urls = mergedUrls,
             ScheduleHint = bestSchedule,
+            Schedule = bestParsedSchedule,
             Shouters = group
                 .OrderByDescending(x => x.Raw.LastSeenUtc)
                 .ThenBy(x => x.Raw.CreatorName, StringComparer.OrdinalIgnoreCase)

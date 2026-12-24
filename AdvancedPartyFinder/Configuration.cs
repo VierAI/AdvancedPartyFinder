@@ -6,7 +6,7 @@ namespace AdvancedPartyFinder;
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 1;
+    public int Version { get; set; } = 2;
 
     // Scanner settings
     public int ScanCooldownSeconds { get; set; } = 6;
@@ -25,6 +25,7 @@ public sealed class Configuration : IPluginConfiguration
     public float AdvPfButtonOffsetY { get; set; } = 0f;
     public bool ShowRawDescriptionToggle { get; set; } = false;
     public bool RequireAllSelectedTags { get; set; } = true;
+    public bool Use24HourTime { get; set; } = false;
 
     // Lifestream & Web settings
     public bool ConfirmBeforeLifestreamTravel { get; set; } = false;
@@ -34,7 +35,6 @@ public sealed class Configuration : IPluginConfiguration
     // User-customizable keyword tags & blacklist
     public List<CustomTagRule> CustomTags { get; set; } =
     [
-        new CustomTagRule { TagName = "Mare", KeywordsCsv = "mare, syncshell", Enabled = true },
         new CustomTagRule { TagName = "Live Band", KeywordsCsv = "band, bard, concert", Enabled = true },
     ];
 
@@ -47,10 +47,13 @@ public sealed class Configuration : IPluginConfiguration
     public HashSet<string> PermanentlyHiddenVenueKeys { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Normalizes deserialized configuration collections, comparers, and numeric bounds.
+    /// Normalizes deserialized configuration collections, comparers, and numeric bounds,
+    /// and runs one-time config migrations. Returns true if a migration modified the config.
     /// </summary>
-    public void Normalize()
+    public bool Normalize()
     {
+        var migrated = false;
+
         ScanCooldownSeconds = Math.Clamp(ScanCooldownSeconds, 5, 60);
         MaxPagesPerScan = Math.Clamp(MaxPagesPerScan, 1, 20);
         StaleListingMinutes = Math.Clamp(StaleListingMinutes, 2, 120);
@@ -63,5 +66,16 @@ public sealed class Configuration : IPluginConfiguration
         PermanentlyHiddenVenueKeys = PermanentlyHiddenVenueKeys is null
             ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             : new HashSet<string>(PermanentlyHiddenVenueKeys, StringComparer.OrdinalIgnoreCase);
+
+        if (Version < 2)
+        {
+            CustomTags.RemoveAll(r =>
+                string.Equals(r.TagName?.Trim(), "Mare", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(r.KeywordsCsv?.Trim(), "mare, syncshell", StringComparison.OrdinalIgnoreCase));
+            Version = 2;
+            migrated = true;
+        }
+
+        return migrated;
     }
 }

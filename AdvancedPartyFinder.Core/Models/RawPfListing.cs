@@ -27,3 +27,8 @@ public sealed record RawPfListing
         return Math.Max(0, SecondsRemaining - elapsed);
     }
 }
+
+/// <summary>
+/// A listing that recently vanished from PF or reached 0s remaining, retained up to 15 minutes.
+/// </summary>
+public readonly record struct EndedPfListing(RawPfListing Listing, DateTimeOffset EndedUtc);

@@ -45,7 +45,8 @@ public sealed class Plugin : IDalamudPlugin
         this.log = log;
 
         this.config = pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
-        this.config.Normalize();
+        if (this.config.Normalize())
+            SaveConfig();
         this.scanner = new PartyFinderScanner(
             partyFinderGui,
             framework,
@@ -75,6 +76,7 @@ public sealed class Plugin : IDalamudPlugin
         pillButton = new NativeStyledPfButton(
             gameGui,
             textureProvider,
+            pluginInterface.UiBuilder.FontAtlas,
             scanner,
             config,
             () => mainWindow.IsOpen = !mainWindow.IsOpen);
@@ -109,6 +111,7 @@ public sealed class Plugin : IDalamudPlugin
         registeredCommands.Clear();
 
         windowSystem.RemoveAllWindows();
+        nativePfButton.Dispose();
         scanner.Dispose();
     }
 

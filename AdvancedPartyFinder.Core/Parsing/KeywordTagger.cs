@@ -45,8 +45,8 @@ public static class KeywordTagger
         // Ratings & Atmosphere
         Rule("18+", TagCategory.Rating, "18+ mature venue", @"(?<![0-9])18\s*\+|\+\s*18(?![0-9])"),
         Rule("21+", TagCategory.Rating, "21+ mature venue", @"(?<![0-9])21\s*\+|\+\s*21(?![0-9])"),
-        Rule("NSFW", TagCategory.Rating, "NSFW content", @"\bnsfw\b|\bn/sfw\b|18\+nsfw|degen\b"),
-        Rule("SFW", TagCategory.Rating, "SFW venue", @"\bsfw\b|\bn/sfw\b"),
+        Rule("NSFW", TagCategory.Rating, "NSFW content", @"(?<![a-z])n[^a-z0-9\s]?sfw(?![a-z])|\(n\)sfw|\[n\]sfw|\bdegen\b"),
+        Rule("SFW", TagCategory.Rating, "SFW venue", @"(?<![a-z])sfw(?![a-z])"),
         Rule("RP", TagCategory.Activity, "Roleplay friendly", @"(?<![a-z0-9])rp(?![a-z])|\broleplay(?:ing)?\b"),
         Rule("ERP", TagCategory.Rating, "ERP friendly", @"\berp\b"),
         Rule("LGBTQ+", TagCategory.Community, "LGBTQ+ friendly", @"\blgbt(?:q(?:ia)?\+?)?\b|\blgbq\+?\b|\bqueer\b"),

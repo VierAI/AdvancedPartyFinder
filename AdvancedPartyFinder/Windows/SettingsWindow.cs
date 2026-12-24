@@ -141,6 +141,13 @@ public sealed class SettingsWindow : Window
             changed = true;
         }
 
+        var use24Hour = config.Use24HourTime;
+        if (ImGui.Checkbox("Use 24-hour time format in Time column (unchecked = 12-hour)", ref use24Hour))
+        {
+            config.Use24HourTime = use24Hour;
+            changed = true;
+        }
+
         if (ImGui.SmallButton("Copy LFG UI Diagnostics"))
         {
             var report = copyLfgDiagnostics();

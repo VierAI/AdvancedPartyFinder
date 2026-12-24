@@ -12,6 +12,7 @@ public sealed record ParsedListing
     public required IReadOnlyList<string> Tags { get; init; }
     public required IReadOnlyList<string> Urls { get; init; }
     public string? ScheduleHint { get; init; }
+    public VenueSchedule? Schedule { get; init; }
     public bool HasBoxedText { get; init; }
 }
 
@@ -29,6 +30,7 @@ public sealed record ConsolidatedVenue
     public required IReadOnlyList<string> Tags { get; init; }
     public required IReadOnlyList<string> Urls { get; init; }
     public string? ScheduleHint { get; init; }
+    public VenueSchedule? Schedule { get; init; }
     public required IReadOnlyList<ParsedListing> Shouters { get; init; }
     public DateTimeOffset FirstSeenUtc { get; init; }
     public DateTimeOffset LastSeenUtc { get; init; }
