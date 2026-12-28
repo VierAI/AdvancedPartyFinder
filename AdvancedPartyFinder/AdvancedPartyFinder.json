@@ -2,7 +2,7 @@
   "Author": "VierAI",
   "Name": "Advanced Party Finder",
   "InternalName": "AdvancedPartyFinder",
-  "AssemblyVersion": "0.5.0.0",
+  "AssemblyVersion": "0.7.1.0",
   "DalamudApiLevel": 15,
   "Punchline": "Search, deduplicate, tag, and Lifestream-travel to Party Finder venues.",
   "Description": "Reads Party Finder venue listings across pages, decodes FFXIV boxed/stylized glyphs into searchable text, consolidates duplicate ads from multiple shouters by address/URL/name, tags venue attributes (18+/21+, NSFW/SFW, Gamba, DJ, RP, venue type, etc.), and integrates one-click Lifestream travel.",

@@ -318,4 +318,51 @@ public sealed class LocationParserTests
         TestAssert.Equal(string.Empty, unknownFallback!.World);
         TestAssert.False(unknownFallback.IsNavigable);
     }
+
+    [Fact]
+    public void ParsesGluedWorldDistrictAndFlexibleLavenderBedsShortenings()
+    {
+        // Glued FaeGob w28 p4
+        const string cantinaAd = "[Immersive RP] Just a lazy afternoon at Drybone's taco saloon. Swing by for some 'shine! cactuarcantina.carrd.co FaeGob w28 p4";
+        var norm = TextNormalizer.Normalize(cantinaAd);
+        var urls = KeywordTagger.ExtractUrls(norm.NormalizedText);
+        var cantinaAddr = LocationParser.Parse(norm.NormalizedText);
+        TestAssert.NotNull(cantinaAddr);
+        TestAssert.Equal("Faerie", cantinaAddr!.World);
+        TestAssert.Equal("Aether", cantinaAddr.DataCenter);
+        TestAssert.Equal(HousingDistrict.Goblet, cantinaAddr.District);
+        TestAssert.Equal(28, cantinaAddr.Ward);
+        TestAssert.Equal((int?)4, cantinaAddr.Plot);
+        TestAssert.Equal("/li Faerie Goblet w28 p4", cantinaAddr.ToLifestreamCommand());
+        TestAssert.Equal("Drybone's taco saloon", VenueNameExtractor.Extract(norm, urls, cantinaAddr, "Host"));
+
+        // Flexible Lavender Beds variants: lavebeds, lave beds, lavenbeds, lavander beds, glued MatLavebeds, bare pair Lavebeds 9-5
+        string[] lavAds =
+        [
+            "Mateus lavebeds W6 P33",
+            "Mateus lave beds W6 P33",
+            "Mateus lavenbeds W6 P33",
+            "Mateus lavander beds W6 P33",
+            "MatLavebeds W6 P33",
+            "Mateus Lavebeds 6-33",
+            "Mateus.Lavebeds.W6.P33",
+        ];
+
+        foreach (var ad in lavAds)
+        {
+            var addr = LocationParser.Parse(ad);
+            TestAssert.NotNull(addr, $"Failed to parse Lavender Beds variant: {ad}");
+            TestAssert.Equal("Mateus", addr!.World);
+            TestAssert.Equal(HousingDistrict.LavenderBeds, addr.District);
+            TestAssert.Equal(6, addr.Ward);
+            TestAssert.Equal((int?)33, addr.Plot);
+            TestAssert.Equal("/li Mateus Lavender w6 p33", addr.ToLifestreamCommand());
+        }
+
+        // Ensure "Gobl" remains Goblin world prefix and does not collide with Goblet
+        var goblinAddr = LocationParser.Parse("Gobl Lavbeds W7 P6");
+        TestAssert.NotNull(goblinAddr);
+        TestAssert.Equal("Goblin", goblinAddr!.World);
+        TestAssert.Equal(HousingDistrict.LavenderBeds, goblinAddr.District);
+    }
 }

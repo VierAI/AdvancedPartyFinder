@@ -3,6 +3,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Windowing;
 using AdvancedPartyFinder.Core.Models;
 using AdvancedPartyFinder.Core.Parsing;
+using AdvancedPartyFinder.Services;
 
 namespace AdvancedPartyFinder.Windows;
 
@@ -11,7 +12,7 @@ public sealed class SettingsWindow : Window
     private readonly Configuration config;
     private readonly Action saveConfig;
     private readonly Action notifyConfigChanged;
-    private readonly Func<string> copyLfgDiagnostics;
+    private readonly ApfEncoderService? encoderService;
 
     private string newTagName = string.Empty;
     private string newTagKeywords = string.Empty;
@@ -23,13 +24,13 @@ public sealed class SettingsWindow : Window
         Configuration config,
         Action saveConfig,
         Action notifyConfigChanged,
-        Func<string> copyLfgDiagnostics)
+        ApfEncoderService? encoderService = null)
         : base("Advanced Party Finder Settings###AdvancedPartyFinderSettings")
     {
         this.config = config;
         this.saveConfig = saveConfig;
         this.notifyConfigChanged = notifyConfigChanged;
-        this.copyLfgDiagnostics = copyLfgDiagnostics;
+        this.encoderService = encoderService;
 
         Size = new Vector2(560, 500);
         SizeCondition = ImGuiCond.FirstUseEver;
@@ -106,6 +107,16 @@ public sealed class SettingsWindow : Window
             }
         }
 
+        var useEncoder = config.UseMlVenueEncoder;
+        if (ImGui.Checkbox("Use ML Venue Encoder (trial-v3c ONNX, automatic regex fallback)", ref useEncoder))
+        {
+            config.UseMlVenueEncoder = useEncoder;
+            changed = true;
+        }
+
+        if (encoderService is not null)
+            ImGui.TextDisabled($"Encoder status: {encoderService.StatusSummary}");
+
         var suppress = config.SuppressNativePfDuringScan;
         if (ImGui.Checkbox("Keep native PF hidden during background Scan PF", ref suppress))
         {
@@ -134,6 +145,13 @@ public sealed class SettingsWindow : Window
             changed = true;
         }
 
+        var hideNonVenues = config.HideNonVenuesByDefault;
+        if (ImGui.Checkbox("Default filter: Hide non-venues (no location, time, or web link)", ref hideNonVenues))
+        {
+            config.HideNonVenuesByDefault = hideNonVenues;
+            changed = true;
+        }
+
         var requireAllTags = config.RequireAllSelectedTags;
         if (ImGui.Checkbox("Require ALL selected tags (unchecked = match ANY selected tag)", ref requireAllTags))
         {
@@ -146,13 +164,6 @@ public sealed class SettingsWindow : Window
         {
             config.Use24HourTime = use24Hour;
             changed = true;
-        }
-
-        if (ImGui.SmallButton("Copy LFG UI Diagnostics"))
-        {
-            var report = copyLfgDiagnostics();
-            if (!string.IsNullOrEmpty(report))
-                ImGui.SetClipboardText(report);
         }
 
         ImGui.Spacing();
@@ -208,15 +219,9 @@ public sealed class SettingsWindow : Window
             changed = true;
         }
 
-        var prefix = config.LifestreamCommandPrefix;
-        if (ImGui.InputText("Copy Command Prefix", ref prefix, 16))
-        {
-            config.LifestreamCommandPrefix = prefix;
-            changed = true;
-        }
-
         if (changed)
             SaveAndNotify();
+
     }
 
     private void DrawCustomTagsTab()

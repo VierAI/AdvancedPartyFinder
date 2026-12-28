@@ -8,12 +8,15 @@ public sealed record ParsedListing
     public required RawPfListing Raw { get; init; }
     public required string NormalizedDescription { get; init; }
     public required string ExtractedName { get; init; }
+    public string FlavorDescription { get; init; } = string.Empty;
     public VenueAddress? Address { get; init; }
     public required IReadOnlyList<string> Tags { get; init; }
     public required IReadOnlyList<string> Urls { get; init; }
     public string? ScheduleHint { get; init; }
     public VenueSchedule? Schedule { get; init; }
     public bool HasBoxedText { get; init; }
+    public bool? EncoderIsVenue { get; init; }
+    public bool UsedEncoder { get; init; }
 }
 
 /// <summary>
@@ -23,6 +26,7 @@ public sealed record ConsolidatedVenue
 {
     public required string ConsolidationKey { get; init; }
     public required string DisplayName { get; init; }
+    public string FlavorDescription { get; init; } = string.Empty;
     public required string PrimaryNormalizedDescription { get; init; }
     public required string PrimaryRawDescription { get; init; }
     public required ulong PrimaryListingId { get; init; }
@@ -36,6 +40,7 @@ public sealed record ConsolidatedVenue
     public DateTimeOffset LastSeenUtc { get; init; }
     public ushort MaxSecondsRemaining { get; init; }
     public bool IsOtherCategory { get; init; }
+    public bool IsLikelyVenue { get; init; } = true;
 
     public int ShouterCount => Shouters.Count;
     public required string PrimaryWorld { get; init; }

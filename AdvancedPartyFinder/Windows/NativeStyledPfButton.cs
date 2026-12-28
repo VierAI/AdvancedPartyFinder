@@ -40,8 +40,6 @@ public sealed unsafe class NativeStyledPfButton : Window, IDisposable
     private Vector2 lastPos;
     private Vector2 lastSize = new(PillWidth, PillHeight);
     private float lastScale = 1f;
-    private bool lastDrawnVisible;
-    private bool lastTextureReady;
 
     public NativeStyledPfButton(
         IGameGui gameGui,
@@ -80,41 +78,33 @@ public sealed unsafe class NativeStyledPfButton : Window, IDisposable
         axisFont = null;
     }
 
-    public string GetDiagnosticsSummary() =>
-        $"visible={lastDrawnVisible}, pos=({lastPos.X:0.0},{lastPos.Y:0.0}), size=({lastSize.X:0.0}x{lastSize.Y:0.0}), scale={lastScale:0.00}, texReady={lastTextureReady}, axisFont={axisFont?.Available ?? false} ({axisFontAtlasPx:0.0}px)";
-
     public override bool DrawConditions()
     {
         if (!config.ShowAdvPfButtonOnNativePf || scanner.IsHidingNativeWindow)
         {
-            lastDrawnVisible = false;
             return false;
         }
 
         var addonPtr = gameGui.GetAddonByName("LookingForGroup");
         if (addonPtr.IsNull)
         {
-            lastDrawnVisible = false;
             return false;
         }
 
         var addon = (AtkUnitBase*)addonPtr.Address;
         if (addon == null || !addon->IsVisible || !addon->IsReady)
         {
-            lastDrawnVisible = false;
             return false;
         }
 
         if (!TryComputeButtonScreenRect(addon, out var pos, out var size, out var scale))
         {
-            lastDrawnVisible = false;
             return false;
         }
 
         lastPos = pos;
         lastSize = size;
         lastScale = scale;
-        lastDrawnVisible = true;
         return true;
     }
 
@@ -146,13 +136,11 @@ public sealed unsafe class NativeStyledPfButton : Window, IDisposable
 
         if (buttonTexture.TryGetWrap(out var wrap, out _) && wrap != null && wrap.Width > 0 && wrap.Height > 0)
         {
-            lastTextureReady = true;
             var tint = active ? 0xFFC4C4C4u : hovered ? 0xFFFFFFFFu : 0xFFE4E4E4u;
             DrawNineSlicePill(drawList, wrap, pMin, pMax, lastSize, lastScale, tint);
         }
         else
         {
-            lastTextureReady = false;
             var bg = active ? 0xF0202020u : hovered ? 0xF23C3C3Cu : 0xEB2C2C2Cu;
             var rounding = 12f * lastScale;
             drawList.AddRectFilled(pMin, pMax, bg, rounding);

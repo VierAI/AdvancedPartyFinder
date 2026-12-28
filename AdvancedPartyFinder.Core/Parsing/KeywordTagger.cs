@@ -61,11 +61,14 @@ public static class KeywordTagger
 
         // Music & Performance
         Rule("DJ", TagCategory.Music, "Live DJ / Twitch stream",
-            @"(?<![a-z])dj(?:'?s)?\b|\blive\s*dj\b|\btwitch\b|\bsync\b|\bmixcloud\b"),
+            @"(?<![a-z])dj(?:'?s)?\b|\blive\s*dj\b|\btwitch\b|\bmixcloud\b"),
         Rule("Music", TagCategory.Music, "Music, bards, or concerts",
             @"\bmusic\b|\bbards?\b|\bband\b|\bconcert\b|\blive\s*sets?\b|♪|♫", checkRaw: true),
         Rule("Open Stage", TagCategory.Activity, "Open stage / dancers / performers",
             @"\bopen\s*stage\b|\bstripper(?:s)?\b|\bdancer(?:s)?\b|\bperformer(?:s)?\b"),
+
+        // Syncshell / Mod-Sync Friendly
+        Rule("Sync", TagCategory.Community, "Syncshell / Wi-Fi / mod-sync friendly", SyncFriendlyPattern),
 
         // Activities & Services
         Rule("Gpose", TagCategory.Activity, "GPose / photography spots", @"\bgpose\b|\bphoto\s*booth\b"),
@@ -87,6 +90,74 @@ public static class KeywordTagger
 
     private static BuiltInRule Rule(string name, TagCategory cat, string desc, string pattern, bool checkRaw = false)
         => new(new TagDefinition(name, cat, desc), new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled, RegexTimeout), checkRaw);
+
+    private static readonly Regex ExplicitSfwLiteralRegex = new(
+        @"(?<![a-z])sfw(?![a-z])|\[swf[\]\}]",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex ExplicitOpenStageLiteralRegex = new(
+        @"\bopen\s*stage\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private const string SyncFriendlyPattern =
+        @"\bwi[-\s]?fi\b|\bsync\s*shells?\b|(?<!\blip[-\s])(?<!\bin\s)\bsync\b(?!\s+with\b)|\blightless\b|\bsnowcloak\b|\bmare\b|" +
+        @"\bmagic\s+(?:is\s+on\b(?!\s+stage\b)|on\b(?!\s+stage\b)|code|key|id\b|shell|sync|friendly|enabled|active|available|up\b|in\s+bio|on\s+carrd|on\s+discord)\b|\bfree\s+magic\b";
+
+    private static readonly Regex ExplicitSyncFriendlyRegex = new(
+        SyncFriendlyPattern,
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex ExplicitNonNegatedErpRegex = new(
+        @"(?<!\bno\s)(?<!\bnot\s)(?<!\banti[-\s])(?<!\bnon[-\s])\berp\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    public static IReadOnlyList<string> MergeEncoderAndCustomTags(
+        IReadOnlyList<string> encoderTags,
+        string normalizedText,
+        IEnumerable<CustomTagRule>? customRules = null)
+    {
+        var tags = new List<string>(encoderTags.Count + 4);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var tag in encoderTags)
+        {
+            if (!string.IsNullOrWhiteSpace(tag) && seen.Add(tag))
+                tags.Add(tag);
+        }
+
+        if (seen.Contains("DJ") && seen.Add("Music"))
+            tags.Add("Music");
+
+        if (!string.IsNullOrWhiteSpace(normalizedText))
+        {
+            if (!seen.Contains("SFW") && SafeIsMatch(ExplicitSfwLiteralRegex, normalizedText) && seen.Add("SFW"))
+                tags.Add("SFW");
+            if (!seen.Contains("Open Stage") && SafeIsMatch(ExplicitOpenStageLiteralRegex, normalizedText) && seen.Add("Open Stage"))
+                tags.Add("Open Stage");
+            if (!seen.Contains("ERP") && SafeIsMatch(ExplicitNonNegatedErpRegex, normalizedText) && seen.Add("ERP"))
+                tags.Add("ERP");
+            if (!seen.Contains("Sync") && SafeIsMatch(ExplicitSyncFriendlyRegex, normalizedText) && seen.Add("Sync"))
+                tags.Add("Sync");
+        }
+
+        if (customRules is not null)
+        {
+            foreach (var custom in customRules)
+            {
+                if (!custom.Enabled || string.IsNullOrWhiteSpace(custom.TagName) || string.IsNullOrWhiteSpace(custom.KeywordsCsv))
+                    continue;
+
+                if (MatchesCustomRule(normalizedText, custom) && seen.Add(custom.TagName.Trim()))
+                    tags.Add(custom.TagName.Trim());
+            }
+        }
+
+        return tags;
+    }
 
     public static IReadOnlyList<string> ExtractTags(
         string normalizedText,
@@ -313,7 +384,8 @@ public static class KeywordTagger
 
         foreach (var label in labels)
         {
-            if (HousingUrlGuardTokens.Contains(label))
+            var lower = label.ToLowerInvariant();
+            if (HousingUrlGuardTokens.Contains(lower) || LocationParser.IsLavenderSingleToken(lower))
                 return true;
         }
 

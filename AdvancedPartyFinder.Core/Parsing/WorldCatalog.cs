@@ -248,7 +248,8 @@ public static class WorldCatalog
         string token,
         out WorldInfo? info,
         bool allowGluedSuffix = true,
-        string? preferredRegion = null)
+        string? preferredRegion = null,
+        bool allowFuzzy = true)
     {
         info = null;
         if (string.IsNullOrWhiteSpace(token))
@@ -307,7 +308,7 @@ public static class WorldCatalog
         }
 
         // 5. Conservative fuzzy match for misspelled longer world names (e.g. "chuculainn" -> "Cuchulainn")
-        if (clean.Length >= 6 && !CommonWordExclusions.Contains(clean))
+        if (allowFuzzy && clean.Length >= 6 && !CommonWordExclusions.Contains(clean))
         {
             WorldInfo? best = null;
             var bestDist = int.MaxValue;

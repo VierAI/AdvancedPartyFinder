@@ -12,4 +12,8 @@
     <ProjectReference Include="..\AdvancedPartyFinder.Core\AdvancedPartyFinder.Core.csproj" />
   </ItemGroup>
 
+  <Target Name="VSTest" DependsOnTargets="Build">
+    <Exec Command="dotnet &quot;$(TargetPath)&quot;" />
+  </Target>
+
 </Project>

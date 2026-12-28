@@ -141,4 +141,20 @@ public sealed class TextNormalizerTests
 
         TestAssert.True(sw.ElapsedMilliseconds < 100, $"RatingStatusOnlyRegex took {sw.ElapsedMilliseconds}ms (ReDoS regression).");
     }
+
+    [Fact]
+    public void ExtractsCleanVenueNamesFromCurlyTagsMidAdBracketsAndReferenceMarks()
+    {
+        var siren = TextNormalizer.Normalize("♥ {Aether}[18+] The Siren's Hideout - Come, bring your woes and let them wash away in the waters. Cact - Gob - W28 - P54 ♥");
+        TestAssert.Equal("The Siren's Hideout", VenueNameExtractor.Extract(siren, [], null, "Host"));
+
+        var nest = TextNormalizer.Normalize("[AFK, lala friendly] The Nest. A cosy Library and Garden with many\nplaces to Sit, Relax and enjoy yourself. Prim-Fam-Gob-W14-P35");
+        TestAssert.Equal("The Nest", VenueNameExtractor.Extract(nest, [], null, "Host"));
+
+        var deadOfNight = TextNormalizer.Normalize("[18+ | AFK | Lala-friendly] Bathhouse Open 24/7 ♥ | [The Dead Of Night] | Bathhouse/Lounge | Aether- Fae - Gob - W12, P38~");
+        TestAssert.Equal("The Dead Of Night", VenueNameExtractor.Extract(deadOfNight, [], null, "Host"));
+
+        var bunjour = TextNormalizer.Normalize("[NOW OPEN]※★BUNJOUR CAFE★ ※Stop by for a cup or Chill & AFK https://bunjourcafe.carrd.co/ Primal | Lamia | Mist | W24 | P14");
+        TestAssert.Equal("BUNJOUR CAFE", VenueNameExtractor.Extract(bunjour, ["https://bunjourcafe.carrd.co/"], null, "Host"));
+    }
 }

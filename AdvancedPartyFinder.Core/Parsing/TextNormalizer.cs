@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace AdvancedPartyFinder.Core.Parsing;
 
@@ -68,6 +69,157 @@ public static class TextNormalizer
         "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX",
     ];
 
+    // Whole-word uniform-case glued address: <world_prefix><district_prefix><ward 1..30>[p<plot 1..60>]
+    private static readonly Regex UniformGluedAddressWordRegex = new(
+        @"(?<![A-Za-z0-9])(?<letters>[a-z]{4,22}|[A-Z]{4,22})(?<ward>w?(?:30|[12][0-9]|[1-9]))(?<plot>p(?:60|[1-5][0-9]|[1-9]))?(?![A-Za-z0-9])",
+        RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(250));
+
+    private static readonly string[] GluedDistrictSuffixes =
+    [
+        "shirogane", "empyreum", "lavender", "lavbeds", "lavbed", "goblet",
+        "lbeds", "mists", "shiro", "gobby", "empy", "mist", "gob", "emp", "lav", "lb",
+    ];
+
+    private static readonly HashSet<string> GluedShortWorldPrefixes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ba", "gob", "mid", "mad", "ser", "fae", "bal", "mat", "zal", "fam",
+        "cact", "gilg", "sarg", "jen", "bryn", "dia", "mal", "behe", "excal",
+        "exo", "hyp", "lam", "levi", "ult", "cuch", "hali", "krak", "mari",
+        "raff", "raf", "ada", "sagi", "phx", "rav",
+    };
+
+    private static readonly HashSet<string> GluedDataCenterExclusions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "aether", "aeth", "primal", "prim", "pri", "crystal", "crys", "cry",
+        "dynamis", "dyna", "dyn", "chaos", "light", "materia", "elem", "elemental",
+        "gaia", "mana", "meteor",
+    };
+
+    /// <summary>
+    /// Splits uniform-case whole-word glued housing tokens (e.g. "sergob12" -> "ser gob 12",
+    /// "bagob28" -> "ba gob 28", "SERGOB12" -> "SER GOB 12") so downstream WordPiece tokenization
+    /// and regex parsers see separate WORLD, DISTRICT, and WARD tokens.
+    /// Records every inserted space index (in the returned string) for reverse offset mapping.
+    /// </summary>
+    public static string SplitGluedAddressWords(string text, out IReadOnlyList<int> insertedSpaceIndices)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            insertedSpaceIndices = Array.Empty<int>();
+            return text;
+        }
+
+        MatchCollection matches;
+        try
+        {
+            matches = UniformGluedAddressWordRegex.Matches(text);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            insertedSpaceIndices = Array.Empty<int>();
+            return text;
+        }
+
+        if (matches.Count == 0)
+        {
+            insertedSpaceIndices = Array.Empty<int>();
+            return text;
+        }
+
+        StringBuilder? sb = null;
+        List<int>? spaces = null;
+        var lastIdx = 0;
+
+        foreach (Match m in matches)
+        {
+            var letters = m.Groups["letters"].Value;
+            if (!TrySplitWorldAndDistrictPrefix(letters, out var splitPos))
+                continue;
+
+            sb ??= new StringBuilder(text.Length + 12);
+            spaces ??= [];
+
+            sb.Append(text, lastIdx, m.Index - lastIdx);
+
+            // World prefix + space + District suffix + space + Ward (+ optional space + Plot)
+            sb.Append(letters, 0, splitPos);
+            spaces.Add(sb.Length);
+            sb.Append(' ');
+            sb.Append(letters, splitPos, letters.Length - splitPos);
+            spaces.Add(sb.Length);
+            sb.Append(' ');
+            sb.Append(m.Groups["ward"].Value);
+
+            if (m.Groups["plot"].Success)
+            {
+                spaces.Add(sb.Length);
+                sb.Append(' ');
+                sb.Append(m.Groups["plot"].Value);
+            }
+
+            lastIdx = m.Index + m.Length;
+        }
+
+        if (sb is null)
+        {
+            insertedSpaceIndices = Array.Empty<int>();
+            return text;
+        }
+
+        sb.Append(text, lastIdx, text.Length - lastIdx);
+        insertedSpaceIndices = spaces!;
+        return sb.ToString();
+    }
+
+    private static bool TrySplitWorldAndDistrictPrefix(string letters, out int splitPos)
+    {
+        splitPos = -1;
+        foreach (var dist in GluedDistrictSuffixes)
+        {
+            if (letters.Length <= dist.Length + 1)
+                continue;
+
+            if (!letters.EndsWith(dist, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var prefixLen = letters.Length - dist.Length;
+            var worldPrefix = letters[..prefixLen];
+            if (GluedDataCenterExclusions.Contains(worldPrefix))
+                continue;
+
+            if (GluedShortWorldPrefixes.Contains(worldPrefix) ||
+                (prefixLen >= 3 && WorldCatalog.TryResolveToken(worldPrefix, out _, allowGluedSuffix: false, allowFuzzy: false)))
+            {
+                splitPos = prefixLen;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Maps a character offset in the post-split text back to the pre-split text given the
+    /// sorted <paramref name="insertedSpaceIndices"/> returned by <see cref="SplitGluedAddressWords"/>.
+    /// </summary>
+    public static int MapPostSplitOffsetToPreSplit(int postSplitOffset, IReadOnlyList<int> insertedSpaceIndices)
+    {
+        if (insertedSpaceIndices.Count == 0 || postSplitOffset <= 0)
+            return postSplitOffset;
+
+        var shift = 0;
+        for (var i = 0; i < insertedSpaceIndices.Count; i++)
+        {
+            if (insertedSpaceIndices[i] < postSplitOffset)
+                shift++;
+            else
+                break;
+        }
+
+        return Math.Max(0, postSplitOffset - shift);
+    }
+
     public static NormalizationResult Normalize(string? input)
     {
         if (string.IsNullOrEmpty(input))
@@ -82,6 +234,13 @@ public static class TextNormalizer
         var gapSinceLastBoxed = new StringBuilder();
         var hadStylized = false;
         var hasEmittedSegment = false;
+        var currentBoxedTouchedPlainAlnum = false;
+
+        void MarkBoxedStartBoundary()
+        {
+            if (currentBoxed.Length == 0 && sb.Length > 0 && char.IsAsciiLetterOrDigit(sb[^1]))
+                currentBoxedTouchedPlainAlnum = true;
+        }
 
         void AppendGapChar(char ch)
         {
@@ -135,21 +294,31 @@ public static class TextNormalizer
             pendingConnector.Clear();
         }
 
-        void FlushBoxed()
+        void FlushBoxed(bool followedByPlainAlnum = false)
         {
             if (currentBoxed.Length > 0)
             {
                 var seg = CollapseSpaces(currentBoxed.ToString());
-                if (seg.Length >= 2)
-                    boxedSegments.Add(seg);
+                var touchesPlainAlnum = currentBoxedTouchedPlainAlnum ||
+                    (followedByPlainAlnum && pendingConnector.Length == 0);
 
-                if (seg.Length >= 2 || (seg.Length == 1 && char.IsLetter(seg[0])))
+                if (!touchesPlainAlnum)
                 {
-                    stylizedSegments.Add(new StylizedSegment(
-                        seg,
-                        hasEmittedSegment ? gapSinceLastBoxed.ToString() : string.Empty));
-                    hasEmittedSegment = true;
-                    gapSinceLastBoxed.Clear();
+                    if (seg.Length >= 2)
+                        boxedSegments.Add(seg);
+
+                    if (seg.Length >= 2 || (seg.Length == 1 && char.IsLetter(seg[0])))
+                    {
+                        stylizedSegments.Add(new StylizedSegment(
+                            seg,
+                            hasEmittedSegment ? gapSinceLastBoxed.ToString() : string.Empty));
+                        hasEmittedSegment = true;
+                        gapSinceLastBoxed.Clear();
+                    }
+                    else
+                    {
+                        AppendGapText(seg);
+                    }
                 }
                 else
                 {
@@ -157,6 +326,7 @@ public static class TextNormalizer
                 }
 
                 currentBoxed.Clear();
+                currentBoxedTouchedPlainAlnum = false;
             }
 
             if (pendingConnector.Length > 0)
@@ -165,6 +335,32 @@ public static class TextNormalizer
                     AppendGapChar(pendingConnector[k]);
                 pendingConnector.Clear();
             }
+        }
+
+        bool IsStylizedGlyphRune(Rune r)
+        {
+            var rcp = r.Value;
+            if (rcp is >= 0xE000 and <= 0xF8FF)
+                return TryDecodeFfxivPua(rcp, out _, out var boxed) && boxed;
+            if (TryDecodeEnclosedUnicode(rcp, out _, out var enclosedBlock) && enclosedBlock)
+                return true;
+            if (SmallCapsLetters.ContainsKey(rcp))
+                return true;
+            return IsStylizedMathOrFullwidth(rcp);
+        }
+
+        bool IsMidWordMixedStylizedRun(int startIndex)
+        {
+            // Preceded directly by a plain ASCII letter/digit (e.g. "al[G]ob" or "Gob[2][8]")
+            if (currentBoxed.Length == 0 && sb.Length > 0 && char.IsAsciiLetterOrDigit(sb[^1]))
+                return true;
+
+            // Followed directly after this contiguous stylized run by a plain ASCII letter/digit (e.g. "[B]al", "[G]ob")
+            var j = startIndex + 1;
+            while (j < runes.Length && IsStylizedGlyphRune(runes[j]))
+                j++;
+
+            return j < runes.Length && runes[j].Value <= 0x7F && char.IsAsciiLetterOrDigit((char)runes[j].Value);
         }
 
         for (var i = 0; i < runes.Length; i++)
@@ -181,15 +377,17 @@ public static class TextNormalizer
                 if (TryDecodeFfxivPua(cp, out var decoded, out var isBoxedText))
                 {
                     hadStylized = true;
-                    sb.Append(decoded);
-                    if (isBoxedText)
+                    if (isBoxedText && !IsMidWordMixedStylizedRun(i))
                     {
+                        MarkBoxedStartBoundary();
+                        sb.Append(decoded);
                         FlushPendingConnectorIntoBoxed();
                         currentBoxed.Append(decoded);
                     }
                     else
                     {
                         FlushBoxed();
+                        sb.Append(decoded);
                         AppendGapText(decoded);
                     }
                 }
@@ -211,15 +409,17 @@ public static class TextNormalizer
             if (TryDecodeEnclosedUnicode(cp, out var enclosed, out var isStylizedBlock))
             {
                 hadStylized = true;
-                sb.Append(enclosed);
-                if (isStylizedBlock)
+                if (isStylizedBlock && !IsMidWordMixedStylizedRun(i))
                 {
+                    MarkBoxedStartBoundary();
+                    sb.Append(enclosed);
                     FlushPendingConnectorIntoBoxed();
                     currentBoxed.Append(enclosed);
                 }
                 else
                 {
                     FlushBoxed();
+                    sb.Append(enclosed);
                     AppendGapText(enclosed);
                 }
                 continue;
@@ -229,9 +429,19 @@ public static class TextNormalizer
             if (SmallCapsLetters.TryGetValue(cp, out var smallCap))
             {
                 hadStylized = true;
-                sb.Append(smallCap);
-                FlushPendingConnectorIntoBoxed();
-                currentBoxed.Append(smallCap);
+                if (!IsMidWordMixedStylizedRun(i))
+                {
+                    MarkBoxedStartBoundary();
+                    sb.Append(smallCap);
+                    FlushPendingConnectorIntoBoxed();
+                    currentBoxed.Append(smallCap);
+                }
+                else
+                {
+                    FlushBoxed();
+                    sb.Append(smallCap);
+                    AppendGapText(smallCap);
+                }
                 continue;
             }
 
@@ -277,14 +487,17 @@ public static class TextNormalizer
                 var stripped = StripCombiningMarks(kd);
                 if (stripped.Length > 0)
                 {
-                    if (IsStylizedMathOrFullwidth(cp))
+                    if (IsStylizedMathOrFullwidth(cp) && !IsMidWordMixedStylizedRun(i))
                     {
                         hadStylized = true;
+                        MarkBoxedStartBoundary();
                         FlushPendingConnectorIntoBoxed();
                         currentBoxed.Append(stripped);
                     }
                     else
                     {
+                        if (IsStylizedMathOrFullwidth(cp))
+                            hadStylized = true;
                         FlushBoxed();
                         AppendGapText(stripped);
                     }
@@ -315,14 +528,14 @@ public static class TextNormalizer
                 continue;
             }
 
-            FlushBoxed();
+            FlushBoxed(followedByPlainAlnum: cp <= 0x7F && char.IsAsciiLetterOrDigit((char)cp));
             AppendGapRune(rune);
             sb.Append(s);
         }
 
         FlushBoxed();
 
-        var normalized = CollapseSpaces(sb.ToString());
+        var normalized = SplitGluedAddressWords(CollapseSpaces(sb.ToString()), out _);
         return new NormalizationResult(normalized, hadStylized, boxedSegments, stylizedSegments);
     }
 

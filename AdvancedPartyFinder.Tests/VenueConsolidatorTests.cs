@@ -370,4 +370,67 @@ public sealed class VenueConsolidatorTests
         var merged = TestAssert.Single(VenueConsolidator.Consolidate(urlRankListings));
         TestAssert.Equal("arcticglow.carrd.co", merged.Urls[0]);
     }
+
+    [Fact]
+    public void FlagsAndFiltersLikelyNonVenuesAndDefaultsSortToAlphabetical()
+    {
+        var listings = new[]
+        {
+            new RawPfListing
+            {
+                ListingId = 9301,
+                CreatorName = "Lala Seeker",
+                HomeWorld = "Famfrit",
+                CurrentWorld = "Famfrit",
+                Category = "Other",
+                IsOtherCategory = true,
+                RawDescription = "Lf an active 18+ fc that does all content and a group of lala girls to hang out with",
+            },
+            new RawPfListing
+            {
+                ListingId = 9302,
+                CreatorName = "Spammer 1",
+                HomeWorld = "Balmung",
+                CurrentWorld = "Balmung",
+                Category = "Other",
+                IsOtherCategory = true,
+                RawDescription = "Zebra Lounge | Live DJ | Balmung Mist W4 P12",
+            },
+            new RawPfListing
+            {
+                ListingId = 9303,
+                CreatorName = "Spammer 2",
+                HomeWorld = "Mateus",
+                CurrentWorld = "Mateus",
+                Category = "Other",
+                IsOtherCategory = true,
+                RawDescription = "Zebra Lounge | Live DJ | Balmung Mist W4 P12",
+            },
+            new RawPfListing
+            {
+                ListingId = 9304,
+                CreatorName = "Solo Host",
+                HomeWorld = "Faerie",
+                CurrentWorld = "Faerie",
+                Category = "Other",
+                IsOtherCategory = true,
+                RawDescription = "Amber Tea House | Open 8pm-11pm EST | Faerie Goblet W10 P5",
+            },
+        };
+
+        var consolidated = VenueConsolidator.Consolidate(listings);
+        TestAssert.Equal(3, consolidated.Count);
+
+        var nonVenue = TestAssert.Single(consolidated, v => v.PrimaryWorld == "Famfrit");
+        TestAssert.False(nonVenue.IsLikelyVenue);
+
+        var opts = new VenueFilterOptions { HideNonVenues = true };
+        var filtered = VenueConsolidator.FilterAndSort(consolidated, opts);
+        TestAssert.Equal(2, filtered.Count);
+
+        // Default sort is NameAscending (Amber Tea House before Zebra Lounge, ignoring Zebra's 2x shouter spam)
+        TestAssert.Equal("Amber Tea House", filtered[0].DisplayName);
+        TestAssert.Equal("Zebra Lounge", filtered[1].DisplayName);
+        TestAssert.Equal(2, filtered[1].ShouterCount);
+    }
 }

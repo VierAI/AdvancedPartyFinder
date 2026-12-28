@@ -143,6 +143,25 @@ public sealed class LifestreamBridge
         }
     }
 
+    public void CopyLocation(VenueAddress address)
+    {
+        var args = address.ToLifestreamArguments();
+        if (string.IsNullOrWhiteSpace(args))
+            return;
+
+        ImGui.SetClipboardText(args);
+        SetStatus($"Copied location: {args}");
+    }
+
+    public void CopyText(string text, string statusLabel)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return;
+
+        ImGui.SetClipboardText(text);
+        SetStatus(statusLabel);
+    }
+
     public void CopyCommand(VenueAddress address, string prefix = "/li")
     {
         var cmd = FormatCommand(address, prefix);

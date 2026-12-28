@@ -2,10 +2,9 @@ namespace AdvancedPartyFinder.Core.Models;
 
 public enum VenueSortMode
 {
-    MostShouters,
+    NameAscending,
     OpenNowFirst,
     RecentlySeen,
-    NameAscending,
     WorldAscending,
     TimeRemainingDescending,
 }
@@ -21,8 +20,9 @@ public sealed class VenueFilterOptions
     public bool OnlyWithAddress { get; set; }
     public bool OnlyOtherCategory { get; set; } = true;
     public bool OnlyReachableRegions { get; set; }
+    public bool HideNonVenues { get; set; }
     public string PlayerHomeRegion { get; set; } = string.Empty;
     public bool RequireAllSelectedTags { get; set; } = true;
-    public VenueSortMode SortMode { get; set; } = VenueSortMode.MostShouters;
+    public VenueSortMode SortMode { get; set; } = VenueSortMode.NameAscending;
     public HashSet<string> HiddenVenueKeys { get; } = new(StringComparer.OrdinalIgnoreCase);
 }

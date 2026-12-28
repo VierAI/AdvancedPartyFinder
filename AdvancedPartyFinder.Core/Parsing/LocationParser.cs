@@ -68,9 +68,15 @@ public static partial class LocationParser
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // Pattern 6: Compact district + numeric pair (e.g. "Mist 9-5", "LB 6/33", "Shiro 16 13")
+    // Pattern 6: Compact district + numeric pair (e.g. "Mist 9-5", "LB 6/33", "Lavebeds 9-5", "Lave beds 6/33", "Shiro 16 13")
     private static readonly Regex DistrictNumericPairRegex = new(
-        @"\b(?<dist>the\s+mist|mists?|lavender\s+beds?|lav\s+beds?|lavenderbeds?|lavbeds?|lavender|lav|lbeds?|lb|the\s+goblet|goblets?|gobs?|shirogane|shirog|shiro|empyreum|empyrium|empyrean|empyr|empy|emp)\b[^\p{L}\p{N}]{1,10}(?<w>\d{1,2})[^\p{L}\p{N}]{1,6}(?<p>\d{1,2})\b",
+        @"\b(?<dist>(?:the\s+)?(?:mists?|(?:lav(?:e(?:n(?:d(?:e(?:r)?)?)?)?)?|lavan(?:d(?:e(?:r)?)?)?)(?:\s*beds?)?|lbeds?|lbs?|gob(?:le(?:ts?)?|s)?|shir(?:o(?:g(?:a(?:n(?:e)?)?)?)?)?|emp(?:y(?:r(?:e(?:u(?:m)?|a(?:n)?)?|i(?:u(?:m)?)?)?)?)?))\b[^\p{L}\p{N}]{1,10}(?<w>\d{1,2})[^\p{L}\p{N}]{1,6}(?<p>\d{1,2})\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    // Pattern 6b: District + bare ward + explicit Plot (e.g. "Gob 28 P5", "BalGob28 P5", "ser gob 12 p30", "FaeMist14 P9")
+    private static readonly Regex DistrictBareWardPlotRegex = new(
+        @"(?<wd>[A-Za-z]{2,22})[^\p{L}\p{N}]{0,4}(?<w>30|[12][0-9]|[1-9])\b[^\p{L}\p{N}]{1,8}(?:\b[pP](?:lot)?\s*[:#\-]?\s*(?<p>60|[1-5][0-9]|[1-9])\b|\b(?<a>apt|apartment)\s*[:#\-]?\s*(?<an>90|[1-8][0-9]|[1-9])\b)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -88,7 +94,8 @@ public static partial class LocationParser
         int? Apartment,
         bool IsSubdivision,
         HousingDistrict? InlineDistrict = null,
-        bool RequiresAdjacentDistrict = false);
+        bool RequiresAdjacentDistrict = false,
+        WorldInfo? InlineWorld = null);
 
     public static VenueAddress? Parse(
         string normalizedText,
@@ -132,6 +139,14 @@ public static partial class LocationParser
         var windowDistrict = FindDistrict(beforeText, afterText, out var matchedDistrictToken);
         var district = anchor.InlineDistrict ?? windowDistrict;
 
+        WorldInfo? gluedWorld = null;
+        if (district == HousingDistrict.Unknown &&
+            TryFindGluedWorldAndDistrict(beforeText, afterText, preferredRegion, out gluedWorld, out var gluedDistrict, out var gluedToken))
+        {
+            district = gluedDistrict;
+            matchedDistrictToken = gluedToken;
+        }
+
         if (anchor.RequiresAdjacentDistrict && district == HousingDistrict.Unknown)
             return null;
 
@@ -139,8 +154,15 @@ public static partial class LocationParser
         if (district == HousingDistrict.Unknown)
             district = FindDistrict(scrubbed, string.Empty, out matchedDistrictToken);
 
-        var worldInfo = FindWorld(beforeText, afterText, matchedDistrictToken, preferredRegion);
+        var worldInfo = anchor.InlineWorld ?? gluedWorld ?? FindWorld(beforeText, afterText, matchedDistrictToken, preferredRegion);
         var worldWasInferred = false;
+
+        // If district matched via glued suffix earlier (e.g. "FaerieGoblet") and worldInfo is still null, extract the world prefix
+        if (worldInfo is null && matchedDistrictToken is not null &&
+            TrySplitGluedWorldAndDistrict(matchedDistrictToken, preferredRegion, out var splitWorld, out _))
+        {
+            worldInfo = splitWorld;
+        }
 
         // If world wasn't in the local window, check the whole ad (exact/alias only without glued-suffix noise)
         if (worldInfo is null)
@@ -269,6 +291,32 @@ public static partial class LocationParser
             }
         }
 
+        // 4b. Glued or separated District + bare ward + explicit Plot/Apt (e.g. "BalGob28 P5", "ser gob 12 p30", "FaeMist14 P9")
+        foreach (Match m in DistrictBareWardPlotRegex.Matches(text))
+        {
+            if (!int.TryParse(m.Groups["w"].Value, out var w) || w is < 1 or > 30)
+                continue;
+
+            int? p = null;
+            int? a = null;
+            if (m.Groups["p"].Success && int.TryParse(m.Groups["p"].Value, out var pv) && pv is >= 1 and <= 60)
+                p = pv;
+            else if (m.Groups["an"].Success && int.TryParse(m.Groups["an"].Value, out var av) && av is >= 1 and <= 90)
+                a = av;
+
+            if (p is null && a is null)
+                continue;
+
+            var wd = m.Groups["wd"].Value;
+            WorldInfo? inlineWorld = null;
+            var dist = MapSimpleDistrictToken(wd.Trim().ToLowerInvariant());
+            if (dist == HousingDistrict.Unknown && TrySplitGluedWorldAndDistrict(wd, null, out inlineWorld, out var gluedDist))
+                dist = gluedDist;
+
+            if (dist != HousingDistrict.Unknown)
+                return new AnchorMatch(m.Index, m.Length, w, p, a, false, dist, InlineWorld: inlineWorld);
+        }
+
         // 5. Ward-only fallback (requires adjacent District in local window)
         foreach (Match m in WardOnlyRegex.Matches(text))
         {
@@ -329,15 +377,62 @@ public static partial class LocationParser
     private static HousingDistrict MapDistrictPhrase(string phrase)
     {
         var lower = phrase.Trim().ToLowerInvariant();
-        if (lower.Contains("lavender") || lower.Contains("lav") || lower is "lb" or "lbed" or "lbeds")
+        if (lower.Contains("lav", StringComparison.Ordinal) || lower is "lb" or "lbs" or "lbed" or "lbeds")
             return HousingDistrict.LavenderBeds;
-        if (lower.Contains("mist"))
+        if (lower.Contains("mist", StringComparison.Ordinal))
             return HousingDistrict.Mist;
-        if (lower.Contains("gob"))
+        if (lower.Contains("gob", StringComparison.Ordinal))
             return HousingDistrict.Goblet;
-        if (lower.Contains("shiro"))
+        if (lower.Contains("shir", StringComparison.Ordinal))
             return HousingDistrict.Shirogane;
-        if (lower.Contains("emp"))
+        if (lower.Contains("emp", StringComparison.Ordinal))
+            return HousingDistrict.Empyreum;
+        return HousingDistrict.Unknown;
+    }
+
+    internal static bool IsLavenderStem(string lower) =>
+        lower.Length >= 3 &&
+        ("lavender".StartsWith(lower, StringComparison.Ordinal) ||
+         "lavander".StartsWith(lower, StringComparison.Ordinal));
+
+    internal static bool IsLavenderSingleToken(string lower)
+    {
+        if (lower is "lb" or "lbs" or "lbed" or "lbeds" or "thelavenderbeds" or "lilyhills")
+            return true;
+        if (IsLavenderStem(lower))
+            return true;
+        if (lower.EndsWith("beds", StringComparison.Ordinal) && IsLavenderStem(lower[..^4]))
+            return true;
+        if (lower.EndsWith("bed", StringComparison.Ordinal) && IsLavenderStem(lower[..^3]))
+            return true;
+        if (lower.EndsWith("s", StringComparison.Ordinal) && IsLavenderStem(lower[..^1]))
+            return true;
+        return false;
+    }
+
+    private static bool IsShiroganeSingleToken(string lower) =>
+        lower is "kugane" or "kobaigoten" ||
+        (lower.Length >= 4 && "shirogane".StartsWith(lower, StringComparison.Ordinal));
+
+    private static bool IsEmpyreumSingleToken(string lower) =>
+        lower is "ishgard" or "ingleside" ||
+        (lower.Length >= 3 &&
+         ("empyreum".StartsWith(lower, StringComparison.Ordinal) ||
+          "empyrium".StartsWith(lower, StringComparison.Ordinal) ||
+          "empyrean".StartsWith(lower, StringComparison.Ordinal)));
+
+    private static HousingDistrict MapSimpleDistrictToken(string lower)
+    {
+        if (lower is "mist" or "mists" or "themist" or "topmast")
+            return HousingDistrict.Mist;
+        if (IsLavenderSingleToken(lower))
+            return HousingDistrict.LavenderBeds;
+        // Keep "gobl" reserved for Goblin world prefix while matching gob/gobs/goble/goblet/goblets
+        if (lower is "gob" or "gobs" or "goble" or "goblet" or "goblets" or "thegoblet" or "sultana" or "sultanas" or "sultanasbreath")
+            return HousingDistrict.Goblet;
+        if (IsShiroganeSingleToken(lower))
+            return HousingDistrict.Shirogane;
+        if (IsEmpyreumSingleToken(lower))
             return HousingDistrict.Empyreum;
         return HousingDistrict.Unknown;
     }
@@ -345,21 +440,106 @@ public static partial class LocationParser
     private static HousingDistrict MapDistrictToken(string token, string? prevToken)
     {
         var t = token.Trim().ToLowerInvariant();
-        return t switch
+        var simple = MapSimpleDistrictToken(t);
+        if (simple != HousingDistrict.Unknown)
+            return simple;
+
+        if (prevToken is not null)
         {
-            "mist" or "mists" or "themist" or "topmast" => HousingDistrict.Mist,
-            "lb" or "lbed" or "lbeds" or "lav" or "lavs" or "lavender" or "lavenderbed" or "lavenderbeds" or "lavbed" or "lavbeds" or "lilyhills" => HousingDistrict.LavenderBeds,
-            "hills" when string.Equals(prevToken, "lily", StringComparison.OrdinalIgnoreCase) => HousingDistrict.LavenderBeds,
-            "bed" or "beds" when string.Equals(prevToken, "lavender", StringComparison.OrdinalIgnoreCase) ||
-                                 string.Equals(prevToken, "lav", StringComparison.OrdinalIgnoreCase) => HousingDistrict.LavenderBeds,
-            "gob" or "gobs" or "goblet" or "thegoblet" or "sultana" or "sultanas" or "sultanasbreath" => HousingDistrict.Goblet,
-            "breath" when string.Equals(prevToken, "sultana", StringComparison.OrdinalIgnoreCase) ||
-                          string.Equals(prevToken, "sultanas", StringComparison.OrdinalIgnoreCase) => HousingDistrict.Goblet,
-            "shiro" or "shirog" or "shirogane" or "kugane" or "kobaigoten" => HousingDistrict.Shirogane,
-            "goten" when string.Equals(prevToken, "kobai", StringComparison.OrdinalIgnoreCase) => HousingDistrict.Shirogane,
-            "emp" or "empy" or "empyr" or "empyreum" or "empyrium" or "empyrean" or "ishgard" or "ingleside" => HousingDistrict.Empyreum,
-            _ => MatchGluedDistrictSuffix(t),
-        };
+            var prev = prevToken.Trim().ToLowerInvariant();
+            if (t == "hills" && prev == "lily")
+                return HousingDistrict.LavenderBeds;
+            if (t is "bed" or "beds" && IsLavenderStem(prev))
+                return HousingDistrict.LavenderBeds;
+            if (t == "breath" && prev is "sultana" or "sultanas")
+                return HousingDistrict.Goblet;
+            if (t == "goten" && prev == "kobai")
+                return HousingDistrict.Shirogane;
+        }
+
+        return MatchGluedDistrictSuffix(t);
+    }
+
+    private static bool TryFindGluedWorldAndDistrict(
+        string beforeText,
+        string afterText,
+        string? preferredRegion,
+        out WorldInfo? world,
+        out HousingDistrict district,
+        out string? matchedToken)
+    {
+        var beforeTokens = Tokenize(beforeText);
+        for (var i = beforeTokens.Length - 1; i >= 0; i--)
+        {
+            if (TrySplitGluedWorldAndDistrict(beforeTokens[i], preferredRegion, out world, out district))
+            {
+                matchedToken = beforeTokens[i];
+                return true;
+            }
+        }
+
+        var afterTokens = Tokenize(afterText);
+        for (var i = 0; i < afterTokens.Length; i++)
+        {
+            if (TrySplitGluedWorldAndDistrict(afterTokens[i], preferredRegion, out world, out district))
+            {
+                matchedToken = afterTokens[i];
+                return true;
+            }
+        }
+
+        world = null;
+        district = HousingDistrict.Unknown;
+        matchedToken = null;
+        return false;
+    }
+
+    private static bool TrySplitGluedWorldAndDistrict(
+        string token,
+        string? preferredRegion,
+        out WorldInfo? world,
+        out HousingDistrict district)
+    {
+        world = null;
+        district = HousingDistrict.Unknown;
+
+        var clean = token.Trim();
+        if (clean.Length < 5)
+            return false;
+
+        var lower = clean.ToLowerInvariant();
+
+        // Don't split a token that is already a standalone district name or exact/alias world name
+        if (MapSimpleDistrictToken(lower) != HousingDistrict.Unknown ||
+            WorldCatalog.TryResolveToken(clean, out _, allowGluedSuffix: false, preferredRegion: preferredRegion, allowFuzzy: false))
+        {
+            return false;
+        }
+
+        // Try longest district suffix first (splitIdx from 3 up to clean.Length - 2)
+        for (var splitIdx = 3; splitIdx <= clean.Length - 2; splitIdx++)
+        {
+            var rightLower = lower[splitIdx..];
+            var candDistrict = MapSimpleDistrictToken(rightLower);
+            if (candDistrict == HousingDistrict.Unknown)
+                continue;
+
+            var left = clean[..splitIdx];
+            if (WorldCatalog.TryResolveToken(
+                    left,
+                    out var candWorld,
+                    allowGluedSuffix: false,
+                    preferredRegion: preferredRegion,
+                    allowFuzzy: false) &&
+                candWorld is not null)
+            {
+                world = candWorld;
+                district = candDistrict;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static HousingDistrict MatchGluedDistrictSuffix(string lowerToken)

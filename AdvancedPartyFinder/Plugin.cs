@@ -20,6 +20,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private readonly Configuration config;
     private readonly PartyFinderScanner scanner;
+    private readonly ApfEncoderService encoderService;
     private readonly LifestreamBridge lifestream;
 
     private readonly WindowSystem windowSystem = new("AdvancedPartyFinder");
@@ -34,9 +35,12 @@ public sealed class Plugin : IDalamudPlugin
         IFramework framework,
         IGameGui gameGui,
         IAddonLifecycle addonLifecycle,
+        IGameInteropProvider gameInterop,
         ITextureProvider textureProvider,
         IClientState clientState,
         IPlayerState playerState,
+        IObjectTable objectTable,
+        ICondition condition,
         IChatGui chatGui,
         IPluginLog log)
     {
@@ -47,14 +51,20 @@ public sealed class Plugin : IDalamudPlugin
         this.config = pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
         if (this.config.Normalize())
             SaveConfig();
+
+        MainWindow? mainWinRef = null;
         this.scanner = new PartyFinderScanner(
             partyFinderGui,
             framework,
             gameGui,
             addonLifecycle,
             clientState,
+            condition,
             log,
-            config);
+            config,
+            () => config.AutoScanOnOpen && (mainWinRef?.IsOpen ?? false),
+            gameInterop);
+        this.encoderService = new ApfEncoderService(pluginInterface, config, log);
         this.lifestream = new LifestreamBridge(pluginInterface, chatGui, log);
 
         NativeStyledPfButton? pillButton = null;
@@ -63,15 +73,17 @@ public sealed class Plugin : IDalamudPlugin
             config,
             SaveConfig,
             () => mainWindow?.NotifyConfigChanged(),
-            () => scanner.BuildLookingForGroupDiagnostics(pillButton?.GetDiagnosticsSummary()));
+            encoderService);
 
         this.mainWindow = new MainWindow(
             scanner,
+            encoderService,
             lifestream,
             config,
             SaveConfig,
             () => settingsWindow.IsOpen = true,
             () => playerState.HomeWorld.ValueNullable?.Name.ExtractText() ?? string.Empty);
+        mainWinRef = this.mainWindow;
 
         pillButton = new NativeStyledPfButton(
             gameGui,
@@ -112,6 +124,7 @@ public sealed class Plugin : IDalamudPlugin
 
         windowSystem.RemoveAllWindows();
         nativePfButton.Dispose();
+        encoderService.Dispose();
         scanner.Dispose();
     }
 

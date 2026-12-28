@@ -14,7 +14,7 @@
 
     <AssemblyName>AdvancedPartyFinder</AssemblyName>
     <RootNamespace>AdvancedPartyFinder</RootNamespace>
-    <Version>0.5.0</Version>
+    <Version>0.7.1</Version>
     <Authors>VierAI</Authors>
     <Description>Advanced Party Finder venue browser with boxed-letter decoding, multi-shouter deduplication, keyword tagging, and one-click Lifestream travel.</Description>
     <RepositoryUrl>https://github.com/VierAI/AdvancedPartyFinder</RepositoryUrl>
@@ -70,6 +70,39 @@
     <None Update="AdvancedPartyFinder.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Update="Assets\Encoder\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
+
+  <Target Name="RunCoreUnitTests" AfterTargets="Build" Condition="'$(Configuration)' == 'Release' and Exists('$(MSBuildThisFileDirectory)..\AdvancedPartyFinder.Tests\AdvancedPartyFinder.Tests.csproj')">
+    <Exec Command="dotnet run --project &quot;$(MSBuildThisFileDirectory)..\AdvancedPartyFinder.Tests\AdvancedPartyFinder.Tests.csproj&quot; -c Release" />
+  </Target>
+
+  <Target Name="PackageDalamudZip" AfterTargets="RunCoreUnitTests" Condition="'$(Configuration)' == 'Release'">
+    <PropertyGroup>
+      <_ZipStageDir>$(IntermediateOutputPath)dalamud-zip\</_ZipStageDir>
+      <_WinOnnxNative>$(OutDir)runtimes\win-x64\native\onnxruntime.dll</_WinOnnxNative>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(_WinOnnxNative)')" Text="Expected win-x64 native onnxruntime.dll at $(_WinOnnxNative)" />
+    <Error Condition="!Exists('$(OutDir)Assets\Encoder\apf_encoder.int8.onnx')" Text="Expected trial-v4 ONNX model at $(OutDir)Assets\Encoder\apf_encoder.int8.onnx" />
+    <RemoveDir Directories="$(_ZipStageDir)" />
+    <MakeDir Directories="$(_ZipStageDir);$(_ZipStageDir)Assets\Encoder\" />
+    <ItemGroup>
+      <_PluginZipFiles Include="$(OutDir)AdvancedPartyFinder.dll" />
+      <_PluginZipFiles Include="$(OutDir)AdvancedPartyFinder.Core.dll" />
+      <_PluginZipFiles Include="$(OutDir)AdvancedPartyFinder.json" />
+      <_PluginZipFiles Include="$(OutDir)Microsoft.ML.OnnxRuntime.dll" />
+      <_PluginZipFiles Include="$(_WinOnnxNative)" />
+      <_PluginZipFiles Include="$(OutDir)AdvancedPartyFinder.pdb" Condition="Exists('$(OutDir)AdvancedPartyFinder.pdb')" />
+      <_PluginZipFiles Include="$(OutDir)AdvancedPartyFinder.Core.pdb" Condition="Exists('$(OutDir)AdvancedPartyFinder.Core.pdb')" />
+      <_EncoderAssetFiles Include="$(OutDir)Assets\Encoder\apf_encoder.int8.onnx" />
+      <_EncoderAssetFiles Include="$(OutDir)Assets\Encoder\vocab.txt" />
+      <_EncoderAssetFiles Include="$(OutDir)Assets\Encoder\labels.json" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_PluginZipFiles)" DestinationFolder="$(_ZipStageDir)" />
+    <Copy SourceFiles="@(_EncoderAssetFiles)" DestinationFolder="$(_ZipStageDir)Assets\Encoder\" />
+    <ZipDirectory SourceDirectory="$(_ZipStageDir)" DestinationFile="$(OutDir)AdvancedPartyFinder.zip" Overwrite="true" />
+  </Target>
 
 </Project>

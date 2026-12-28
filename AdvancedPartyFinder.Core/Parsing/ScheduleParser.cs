@@ -90,9 +90,9 @@ public static class ScheduleParser
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // Preceding housing district guard so "Goblet 12/25" or "Mist 13/35" is never parsed as a date
+    // Preceding housing district guard so "Goblet 12/25" or "Lavebeds 12/25" is never parsed as a date
     private static readonly Regex PrecedingHousingTokenRegex = new(
-        @"\b(?:mist|mists|goblet|gob|lavender|lav|beds|lavbeds?|lb|shirogane|shiro|empyreum|empy|ward|w|plot|p)\s*$",
+        @"\b(?:mists?|gob(?:le(?:ts?)?|s)?|(?:lav(?:e(?:n(?:d(?:e(?:r)?)?)?)?)?|lavan(?:d(?:e(?:r)?)?)?)(?:\s*beds?)?|beds?|lbeds?|lbs?|shir(?:o(?:g(?:a(?:n(?:e)?)?)?)?)?|emp(?:y(?:r(?:e(?:u(?:m)?|a(?:n)?)?|i(?:u(?:m)?)?)?)?)?|ward|w|plot|p)\s*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 

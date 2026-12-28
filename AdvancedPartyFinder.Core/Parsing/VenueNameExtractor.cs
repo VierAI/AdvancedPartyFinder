@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 using AdvancedPartyFinder.Core.Models;
 
@@ -11,14 +12,24 @@ public static class VenueNameExtractor
 {
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
 
-    private static readonly Regex LeadingTagPrefixRegex = new(
-        @"^(?:[\[\(][\s/\-+]*(?:(?:18\+|21\+|nsfw|sfw|rp|erp|afk|gamba|dj|open|new|24/7)[\s/\-+]*)+[\]\)]\s*)+",
-        RegexOptions.IgnoreCase | RegexOptions.NonBacktracking,
+    private static readonly Regex SplitTriggersRegex = new(
+        @"\s*(?:\||│|★|☆|♥|♡|☃|•|·|※|—|--|\bis\s+open\b|\bnow\s+open\b|\blive\s+dj|\b18\+|\b21\+|\bnsfw\b|\bsfw\b|\b\d{1,2}/\d{1,2}\b)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    private static readonly Regex SplitTriggersRegex = new(
-        @"\s*(?:\||★|☆|♥|♡|☃|•|·|—|--|\bis\s+open\b|\bnow\s+open\b|\blive\s+dj|\b18\+|\b21\+|\bnsfw\b|\bsfw\b|\b\d{1,2}/\d{1,2}\b)",
+    private static readonly Regex ConversationalPreambleRegex = new(
+        @"^(?:welcome\s+to|come\s+(?:hang\s+out|chill|vibe|visit|relax)\s+at|just\s+an?\s+(?:[a-z']+\s+){1,3}at)\s+",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex TitleAbbrevSuffixRegex = new(
+        @"\b(?:st|mt|dr|mr|mrs|ms|vs|jr|sr)$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex SpacedDashRegex = new(
+        @"\s+[-–—]\s+",
+        RegexOptions.Compiled,
         RegexTimeout);
 
     private static readonly Regex GenericPhraseRegex = new(
@@ -47,8 +58,13 @@ public static class VenueNameExtractor
         RegexTimeout);
 
     private static readonly Regex ClauseSplitRegex = new(
-        @"[|│★☆♥♡☃•·]+",
+        @"[|│★☆♥♡☃•·※]+",
         RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex WordTokenSplitRegex = new(
+        @"[^a-z0-9+]+",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
     private static readonly Regex ApostropheSuffixUpperRegex = new(
@@ -66,6 +82,22 @@ public static class VenueNameExtractor
         RegexOptions.Compiled,
         RegexTimeout);
 
+    private static readonly HashSet<string> GenericBannerTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "bathhouse", "bath", "house", "lounge", "club", "nightclub", "dance", "hall",
+        "bar", "pub", "tavern", "saloon", "cafe", "bakery", "bistro", "casino", "brothel",
+        "spa", "onsen", "venue", "spot", "hangout", "hanging",
+        "open", "now", "is", "24", "7", "late", "tonight", "live", "djs", "dj",
+        "18+", "21+", "+18", "+21", "18", "21", "nsfw", "sfw", "rp", "erp", "afk",
+        "lala", "friendly", "only", "and", "or", "for", "all", "welcome", "new", "location",
+    };
+
+    private static readonly HashSet<string> TaglineCtaStarters = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "come", "bring", "join", "swing", "stop", "check", "visit", "open", "now", "live",
+        "we", "a", "an", "for", "where", "featuring", "hiring", "looking", "new", "chill", "relax",
+    };
+
     public static string Extract(
         NormalizationResult norm,
         IReadOnlyList<string> urls,
@@ -76,21 +108,21 @@ public static class VenueNameExtractor
         if (TryExtractFromStylizedSegments(norm) is { } stylizedName)
             return stylizedName;
 
-        // 2. Try leading clause before separators / "is open" / "Live DJ" / tags
+        // 2. Try leading clause before separators / "is open" / "Live DJ" / tags / sentence breaks
         var text = StripLeadingTagsAndDecor(norm.NormalizedText);
         var leading = SplitBeforeTrigger(text);
         if (IsUsefulName(leading))
             return CapLength(leading, 42);
 
-        // If the very first clause was just a status/time/tag banner (e.g. "Open 2-6am EST | Bold's Bday!"), try next clauses
-        foreach (var rawClause in SafeSplitClauses(text).Take(3))
+        // If the very first clause was just a status/time/tag/venue-type banner (e.g. "Bathhouse Open 24/7 | [The Dead Of Night]"), try next clauses
+        foreach (var rawClause in SafeSplitClauses(text).Take(4))
         {
-            var clause = CleanCandidate(StripLeadingTagsAndDecor(rawClause));
+            var clause = SplitBeforeTrigger(UnwrapOuterBrackets(StripLeadingTagsAndDecor(rawClause)));
             if (IsUsefulName(clause))
                 return CapLength(clause, 42);
         }
 
-        // 3. Fallback to website / carrd subdomain (e.g. "starmistbathlounge.carrd.co" -> "starmistbathlounge", "the-florette.com" -> "The Florette")
+        // 3. Fallback to website / carrd subdomain (e.g. "starmistbathlounge.carrd.co" -> "Starmistbathlounge", "the-florette.com" -> "The Florette")
         foreach (var url in urls)
         {
             var hostName = ExtractNameFromUrl(url);
@@ -99,7 +131,7 @@ public static class VenueNameExtractor
         }
 
         // 4. Fallback to first 38 chars of cleaned text
-        var fallback = CleanCandidate(text);
+        var fallback = CleanCandidate(UnwrapOuterBrackets(text));
         if (fallback.Length >= 3)
             return CapLength(fallback, 38);
 
@@ -135,7 +167,7 @@ public static class VenueNameExtractor
             if (string.IsNullOrWhiteSpace(first) || IsGenericOrMetaSegment(first))
                 continue;
 
-            var combined = new System.Text.StringBuilder(first);
+            var combined = new StringBuilder(first);
             var j = i + 1;
             while (j < segments.Count)
             {
@@ -161,39 +193,225 @@ public static class VenueNameExtractor
             return CapLength(cased, 48);
         }
 
+        // Second pass: if the ad's ONLY boxed/stylized title is an explicit >=2-word venue name composed
+        // of venue/tag words (e.g. boxed "[AFK CLUB]" or "[RP TAVERN]"), prefer it over surrounding prose
+        // as long as it is not pure rating/status/open/time boilerplate.
+        for (var i = 0; i < segments.Count; i++)
+        {
+            var candidate = StripTrailingRatingSuffix(CleanCandidate(segments[i].Text));
+            if (candidate.Length < 4 || !candidate.Contains(' '))
+                continue;
+
+            if (SafeIsMatch(GenericPhraseRegex, candidate) ||
+                SafeIsMatch(RatingStatusOnlyRegex, candidate) ||
+                SafeIsMatch(OpenTimePhraseRegex, candidate) ||
+                CountLetters(candidate) < 4)
+            {
+                continue;
+            }
+
+            return CapLength(TitleCaseIfAllCaps(candidate), 48);
+        }
+
         return null;
     }
 
+    /// <summary>
+    /// Backtracking-free O(N) stripper that interleaves decorative leading symbols with
+    /// short closed bracket prefixes ([...], {...}, (...), &lt;...&gt;, 【...】, 「...」) when
+    /// at least 3 letters of venue text remain afterward.
+    /// </summary>
     private static string StripLeadingTagsAndDecor(string input)
     {
-        string text;
-        try
+        if (string.IsNullOrWhiteSpace(input))
+            return string.Empty;
+
+        var span = input.AsSpan();
+
+        for (var iter = 0; iter < 10; iter++)
         {
-            text = LeadingTagPrefixRegex.Replace(input, string.Empty).Trim();
-        }
-        catch (RegexMatchTimeoutException)
-        {
-            text = input.Trim();
+            span = TrimLeadingDecor(span);
+            if (span.IsEmpty)
+                break;
+
+            if (!TryGetMatchingCloseBracket(span[0], out var closeCh))
+                break;
+
+            var maxScan = Math.Min(span.Length, 46);
+            var closeIdx = -1;
+            for (var k = 1; k < maxScan; k++)
+            {
+                var c = span[k];
+                if (c == span[0])
+                    break;
+                if (c == closeCh)
+                {
+                    closeIdx = k;
+                    break;
+                }
+            }
+
+            if (closeIdx < 1)
+                break;
+
+            var remainder = TrimLeadingDecor(span[(closeIdx + 1)..]);
+            if (CountLetters(remainder) < 3)
+                break;
+
+            span = remainder;
         }
 
-        return text.TrimStart('-', ':', '|', '★', '☆', '♥', '♡', '☃', '♪', '♫', '•', '·', '~', '✦', '✧', '♦', '◆', '†', ' ');
+        return span.ToString();
+    }
+
+    private static ReadOnlySpan<char> TrimLeadingDecor(ReadOnlySpan<char> span)
+    {
+        var idx = 0;
+        while (idx < span.Length && IsDecorativeEdgeChar(span[idx], allowTerminalSentencePunct: false))
+            idx++;
+        return span[idx..];
+    }
+
+    private static string UnwrapOuterBrackets(string s)
+    {
+        if (string.IsNullOrWhiteSpace(s))
+            return string.Empty;
+
+        var trimmed = s.Trim();
+        if (trimmed.Length >= 5 &&
+            TryGetMatchingCloseBracket(trimmed[0], out var closeCh) &&
+            trimmed[^1] == closeCh)
+        {
+            var inner = trimmed.AsSpan(1, trimmed.Length - 2);
+            if (inner.IndexOf(closeCh) < 0)
+                return inner.Trim().ToString();
+        }
+
+        return trimmed;
+    }
+
+    private static bool TryGetMatchingCloseBracket(char open, out char close)
+    {
+        close = open switch
+        {
+            '[' => ']',
+            '{' => '}',
+            '(' => ')',
+            '<' => '>',
+            '【' => '】',
+            '「' => '」',
+            '『' => '』',
+            '〔' => '〕',
+            '〖' => '〗',
+            '《' => '》',
+            '«' => '»',
+            _ => '\0',
+        };
+        return close != '\0';
     }
 
     private static string SplitBeforeTrigger(string text)
     {
-        var leading = text;
+        if (string.IsNullOrWhiteSpace(text))
+            return string.Empty;
+
+        var working = UnwrapOuterBrackets(text);
+
+        // 1. Strip conversational preambles ("Welcome to X", "Just a lazy afternoon at X", "Come hang out at X")
         try
         {
-            var splitMatch = SplitTriggersRegex.Match(text);
-            if (splitMatch.Success && splitMatch.Index > 0)
-                leading = text[..splitMatch.Index];
+            var pm = ConversationalPreambleRegex.Match(working);
+            if (pm.Success && pm.Length < working.Length)
+            {
+                var afterPreamble = working[pm.Length..].TrimStart();
+                if (CountLetters(afterPreamble) >= 3)
+                    working = afterPreamble;
+            }
         }
         catch (RegexMatchTimeoutException)
         {
-            leading = text;
         }
 
-        return CleanCandidate(leading);
+        // 2. Split on primary symbol / status / rating triggers
+        var leading = working;
+        try
+        {
+            var splitMatch = SplitTriggersRegex.Match(working);
+            if (splitMatch.Success && splitMatch.Index > 0)
+                leading = working[..splitMatch.Index];
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            leading = working;
+        }
+
+        // 3. Split on sentence boundary (!, ?, ~, or ". " when not a title abbreviation like St./Mt./Dr.)
+        leading = CutAtSentenceBoundary(leading);
+
+        // 4. Split "Name - Tagline" on spaced dashes while preserving short "Name - Subtitle" titles
+        leading = CutAtTaglineDashIfNeeded(leading);
+
+        return CleanCandidate(UnwrapOuterBrackets(leading));
+    }
+
+    private static string CutAtSentenceBoundary(string text)
+    {
+        for (var i = 0; i < text.Length; i++)
+        {
+            var ch = text[i];
+            if (ch is '!' or '?' or '~')
+            {
+                var prefix = text[..i];
+                if (CountLetters(prefix) >= 3)
+                    return prefix;
+            }
+            else if (ch == '.' && (i + 1 >= text.Length || char.IsWhiteSpace(text[i + 1])))
+            {
+                var prefix = text[..i].TrimEnd();
+                if (CountLetters(prefix) >= 3 && !SafeIsMatch(TitleAbbrevSuffixRegex, prefix))
+                    return prefix;
+            }
+        }
+
+        return text;
+    }
+
+    private static string CutAtTaglineDashIfNeeded(string text)
+    {
+        Match m;
+        try
+        {
+            m = SpacedDashRegex.Match(text);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return text;
+        }
+
+        if (!m.Success || m.Index <= 0)
+            return text;
+
+        var left = text[..m.Index].Trim();
+        var right = text[(m.Index + m.Length)..].Trim();
+        if (CountLetters(left) < 3 || string.IsNullOrEmpty(right))
+            return text;
+
+        // Keep short "Name - Subtitle" titles (e.g., "The Cuddle Puddle - HIdeaway", "Ophe'lia - Lounge")
+        if (text.Length <= 34)
+        {
+            var rightWords = right.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (rightWords.Length is >= 1 and <= 3)
+            {
+                var firstRightWord = rightWords[0].Trim(',', '.', '!', '?', ':', ';');
+                var isCtaOrWorld = TaglineCtaStarters.Contains(firstRightWord) ||
+                                   LocationParser.IsLavenderSingleToken(firstRightWord.ToLowerInvariant()) ||
+                                   WorldCatalog.TryResolveToken(firstRightWord, out _, allowGluedSuffix: false, allowFuzzy: false);
+                if (!isCtaOrWorld)
+                    return text;
+            }
+        }
+
+        return left;
     }
 
     private static string[] SafeSplitClauses(string text)
@@ -222,7 +440,7 @@ public static class VenueNameExtractor
 
         foreach (var rune in trimmed.EnumerateRunes())
         {
-            if (System.Text.Rune.IsLetterOrDigit(rune))
+            if (Rune.IsLetterOrDigit(rune))
                 return false;
 
             if (rune.Value is '|' or '│' or '║' or '(' or ')' or '[' or ']' or '{' or '}' or '<' or '>' or ';' or ',' or '/' or '\\')
@@ -250,7 +468,37 @@ public static class VenueNameExtractor
     private static bool IsGenericOrMetaSegment(string candidate) =>
         SafeIsMatch(GenericPhraseRegex, candidate) ||
         SafeIsMatch(RatingStatusOnlyRegex, candidate) ||
-        SafeIsMatch(OpenTimePhraseRegex, candidate);
+        SafeIsMatch(OpenTimePhraseRegex, candidate) ||
+        IsPureGenericVenueBanner(candidate);
+
+    private static bool IsPureGenericVenueBanner(string candidate)
+    {
+        if (string.IsNullOrWhiteSpace(candidate))
+            return true;
+
+        string[] tokens;
+        try
+        {
+            tokens = WordTokenSplitRegex.Split(candidate);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
+        }
+
+        var count = 0;
+        foreach (var tok in tokens)
+        {
+            if (string.IsNullOrEmpty(tok))
+                continue;
+
+            count++;
+            if (!GenericBannerTokens.Contains(tok))
+                return false;
+        }
+
+        return count > 0;
+    }
 
     private static bool SafeIsMatch(Regex regex, string input)
     {
@@ -289,8 +537,51 @@ public static class VenueNameExtractor
 
     private static string CleanCandidate(string s)
     {
-        var trimmed = s.Trim(' ', '-', ':', '|', '★', '☆', '♥', '♡', '☃', '♪', '♫', '•', '·', '!', '?', '/', '\\', ',', '.');
-        return MultiSpaceRegex.Replace(trimmed, " ");
+        if (string.IsNullOrEmpty(s))
+            return string.Empty;
+
+        var start = 0;
+        while (start < s.Length && IsDecorativeEdgeChar(s[start], allowTerminalSentencePunct: true))
+            start++;
+
+        var end = s.Length - 1;
+        while (end >= start && IsDecorativeEdgeChar(s[end], allowTerminalSentencePunct: true))
+            end--;
+
+        if (start > end)
+            return string.Empty;
+
+        return MultiSpaceRegex.Replace(s[start..(end + 1)], " ");
+    }
+
+    private static bool IsDecorativeEdgeChar(char ch, bool allowTerminalSentencePunct)
+    {
+        if (char.IsWhiteSpace(ch))
+            return true;
+
+        if (ch is '-' or ':' or '|' or '│' or '★' or '☆' or '♥' or '♡' or '☃' or '♪' or '♫' or '•' or '·' or '~' or '✦' or '✧' or '♦' or '◆' or '†' or '‡' or '※')
+            return true;
+
+        if (allowTerminalSentencePunct && ch is '!' or '?' or '/' or '\\' or ',' or '.')
+            return true;
+
+        if (!allowTerminalSentencePunct && ch is '\'')
+            return true;
+
+        var cat = CharUnicodeInfo.GetUnicodeCategory(ch);
+        return cat is UnicodeCategory.OtherSymbol or UnicodeCategory.ModifierSymbol;
+    }
+
+    private static int CountLetters(ReadOnlySpan<char> span)
+    {
+        var letters = 0;
+        for (var i = 0; i < span.Length; i++)
+        {
+            if (char.IsLetter(span[i]))
+                letters++;
+        }
+
+        return letters;
     }
 
     private static bool IsUsefulName(string candidate)
@@ -301,16 +592,16 @@ public static class VenueNameExtractor
         if (SafeIsMatch(StandaloneStopWordRegex, candidate) || IsGenericOrMetaSegment(candidate))
             return false;
 
-        // Reject pure numbers/punctuation
-        var letters = 0;
-        foreach (var ch in candidate)
-        {
-            if (char.IsLetter(ch))
-                letters++;
-        }
-
-        return letters >= 3;
+        return CountLetters(candidate) >= 3;
     }
+
+    private static readonly HashSet<string> PreservedUpperAcronyms = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "AFK", "RP", "ERP", "DJ", "DJS", "VIP", "SFW", "NSFW",
+        "LGBT", "LGBTQ", "LGBTQ+", "LGBTQIA", "LGBTQIA+",
+        "FFXIV", "XIV", "FC", "WFH", "HQ", "OTB", "DR", "DRT", "BJ",
+        "NA", "EU", "JP", "OCE", "II", "III", "IV", "VI", "VII", "VIII", "IX",
+    };
 
     private static string TitleCaseIfAllCaps(string s)
     {
@@ -342,14 +633,28 @@ public static class VenueNameExtractor
             var titled = CultureInfo.InvariantCulture.TextInfo.ToTitleCase(s.ToLowerInvariant());
             try
             {
-                return ApostropheSuffixUpperRegex.Replace(
+                titled = ApostropheSuffixUpperRegex.Replace(
                     titled,
                     m => "'" + m.Groups[1].Value.ToLowerInvariant());
             }
             catch (RegexMatchTimeoutException)
             {
-                return titled;
             }
+
+            // Preserve intentional acronyms (e.g. "AFK CLUB" -> "AFK Club", "VIP LOUNGE" -> "VIP Lounge")
+            var parts = titled.Split(' ');
+            var changed = false;
+            for (var i = 0; i < parts.Length; i++)
+            {
+                var core = parts[i].Trim(',', '.', '!', '?', ':', ';', '-', '(', ')', '[', ']');
+                if (core.Length >= 2 && PreservedUpperAcronyms.Contains(core))
+                {
+                    parts[i] = parts[i].Replace(core, core.ToUpperInvariant(), StringComparison.Ordinal);
+                    changed = true;
+                }
+            }
+
+            return changed ? string.Join(' ', parts) : titled;
         }
 
         return s;

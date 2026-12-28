@@ -2,7 +2,9 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Dalamud.Game.Addon.Lifecycle;
 using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
+using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.Gui.PartyFinder.Types;
+using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using Dalamud.Utility;
 using FFXIVClientStructs.FFXIV.Client.UI;
@@ -37,10 +39,28 @@ public sealed unsafe class PartyFinderScanner : IDisposable
     private readonly IGameGui gameGui;
     private readonly IAddonLifecycle addonLifecycle;
     private readonly IClientState clientState;
+    private readonly ICondition condition;
     private readonly IPluginLog log;
     private readonly Configuration config;
+    private readonly Func<bool>? shouldAutoScanOnLogin;
 
     private const double RecentlyEndedRetentionSeconds = 15 * 60;
+    private const double PostLoginSettleSeconds = 1.5;
+
+    private const uint MaxSystemUiChromeSoundId = 36; // 1..36 = FFXIV UI/system chrome; 37..52 (0x25..0x34) = chat <se.1>..<se.16>
+    private const long HiddenActionTailMuteTicks = 120 * TimeSpan.TicksPerMillisecond;
+
+    private delegate byte PlaySoundEffectDelegate(uint effectId, nint soundData1, nint soundData2, byte unk);
+
+    [ThreadStatic]
+    private static int hiddenUiSoundMuteDepth;
+
+    [ThreadStatic]
+    private static int lifecycleMuteStackDepth;
+
+    private int gameMainThreadId;
+    private long suppressUiChromeUntilUtcTicks;
+    private Hook<PlaySoundEffectDelegate>? playSoundEffectHook;
 
     private readonly object cacheLock = new();
     private readonly Dictionary<ulong, RawPfListing> listings = new();
@@ -70,6 +90,13 @@ public sealed unsafe class PartyFinderScanner : IDisposable
     private bool scanningBackward;
     private bool currentPageAlreadyVisited;
     private bool refreshRetryAttemptedThisPage;
+    private bool reopenAfterClosePending;
+    private bool reopenAttemptedThisScan;
+    private bool wasLoggedIn;
+    private bool pendingPostLoginScan;
+    private DateTimeOffset postLoginClearSinceUtc = DateTimeOffset.MinValue;
+
+    public event Action<IReadOnlyList<RawPfListing>>? ScanCompleted;
 
     private ScanState State
     {
@@ -87,6 +114,17 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         {
             var ticks = Interlocked.Read(ref lastListingReceivedUtcTicks);
             return ticks == 0 ? DateTimeOffset.MinValue : new DateTimeOffset(ticks, TimeSpan.Zero);
+        }
+    }
+
+    public DateTimeOffset LastScanActivityUtc
+    {
+        get
+        {
+            var latest = LastReceiveUtc;
+            if (lastScanFinishedUtc > latest) latest = lastScanFinishedUtc;
+            if (lastScanStartedUtc > latest) latest = lastScanStartedUtc;
+            return latest;
         }
     }
 
@@ -123,20 +161,50 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         IGameGui gameGui,
         IAddonLifecycle addonLifecycle,
         IClientState clientState,
+        ICondition condition,
         IPluginLog log,
-        Configuration config)
+        Configuration config,
+        Func<bool>? shouldAutoScanOnLogin = null,
+        IGameInteropProvider? gameInterop = null)
     {
         this.partyFinderGui = partyFinderGui;
         this.framework = framework;
         this.gameGui = gameGui;
         this.addonLifecycle = addonLifecycle;
         this.clientState = clientState;
+        this.condition = condition;
         this.log = log;
         this.config = config;
+        this.shouldAutoScanOnLogin = shouldAutoScanOnLogin;
+        this.wasLoggedIn = clientState.IsLoggedIn;
+
+        if (gameInterop != null)
+        {
+            try
+            {
+                var playSeAddr = (nint)UIGlobals.MemberFunctionPointers.PlaySoundEffect;
+                if (playSeAddr != nint.Zero)
+                {
+                    this.playSoundEffectHook = gameInterop.HookFromAddress<PlaySoundEffectDelegate>(playSeAddr, PlaySoundEffectDetour);
+                    this.playSoundEffectHook.Enable();
+                }
+            }
+            catch (Exception ex)
+            {
+                log.Warning(ex, "Could not hook UIGlobals.PlaySoundEffect; relying on OpenSoundEffectId/Close(true) muting");
+            }
+        }
 
         this.partyFinderGui.ReceiveListing += OnReceiveListing;
         this.framework.Update += OnFrameworkUpdate;
-        this.addonLifecycle.RegisterListener(AddonEvent.PostSetup, "LookingForGroup", OnLookingForGroupLifecycle);
+        // Hide IsVisible only on PreDraw so AddonLookingForGroup runs OnSetup + initial Update cleanly while drawing zero frames.
+        // Bracket Pre/Post lifecycle callbacks so any sound triggered inside LookingForGroup while hidden is muted unconditionally.
+        this.addonLifecycle.RegisterListener(AddonEvent.PreSetup, "LookingForGroup", OnLookingForGroupMutePre);
+        this.addonLifecycle.RegisterListener(AddonEvent.PostSetup, "LookingForGroup", OnLookingForGroupMutePost);
+        this.addonLifecycle.RegisterListener(AddonEvent.PreUpdate, "LookingForGroup", OnLookingForGroupMutePre);
+        this.addonLifecycle.RegisterListener(AddonEvent.PostUpdate, "LookingForGroup", OnLookingForGroupMutePost);
+        this.addonLifecycle.RegisterListener(AddonEvent.PreReceiveEvent, "LookingForGroup", OnLookingForGroupMutePre);
+        this.addonLifecycle.RegisterListener(AddonEvent.PostReceiveEvent, "LookingForGroup", OnLookingForGroupMutePost);
         this.addonLifecycle.RegisterListener(AddonEvent.PreDraw, "LookingForGroup", OnLookingForGroupLifecycle);
     }
 
@@ -145,8 +213,15 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         CancelScan();
         partyFinderGui.ReceiveListing -= OnReceiveListing;
         framework.Update -= OnFrameworkUpdate;
-        addonLifecycle.UnregisterListener(AddonEvent.PostSetup, "LookingForGroup", OnLookingForGroupLifecycle);
+        addonLifecycle.UnregisterListener(AddonEvent.PreSetup, "LookingForGroup", OnLookingForGroupMutePre);
+        addonLifecycle.UnregisterListener(AddonEvent.PostSetup, "LookingForGroup", OnLookingForGroupMutePost);
+        addonLifecycle.UnregisterListener(AddonEvent.PreUpdate, "LookingForGroup", OnLookingForGroupMutePre);
+        addonLifecycle.UnregisterListener(AddonEvent.PostUpdate, "LookingForGroup", OnLookingForGroupMutePost);
+        addonLifecycle.UnregisterListener(AddonEvent.PreReceiveEvent, "LookingForGroup", OnLookingForGroupMutePre);
+        addonLifecycle.UnregisterListener(AddonEvent.PostReceiveEvent, "LookingForGroup", OnLookingForGroupMutePost);
         addonLifecycle.UnregisterListener(AddonEvent.PreDraw, "LookingForGroup", OnLookingForGroupLifecycle);
+        playSoundEffectHook?.Dispose();
+        playSoundEffectHook = null;
     }
 
     public IReadOnlyList<RawPfListing> GetSnapshot()
@@ -212,6 +287,8 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         scanningBackward = false;
         currentPageAlreadyVisited = false;
         refreshRetryAttemptedThisPage = false;
+        reopenAfterClosePending = false;
+        reopenAttemptedThisScan = false;
         LastScanTotalPages = 0;
 
         var addon = GetLookingForGroupAddon();
@@ -258,7 +335,23 @@ public sealed unsafe class PartyFinderScanner : IDisposable
                     return false;
                 }
 
-                agent->Show();
+                // If a lingering hidden LookingForGroup addon or stuck active agent state exists (e.g. after hours idle),
+                // reset via Hide()/Close(true) first because AgentInterface.Show() is a no-op while IsAgentActive() is true.
+                if (addon != null && !addon->IsVisible)
+                {
+                    CloseHiddenAddonAndResetAgent(addon);
+                    reopenAfterClosePending = true;
+                }
+                else
+                {
+                    using (BeginHiddenUiSoundMute())
+                    {
+                        if (agent->IsAgentActive())
+                            agent->Hide();
+
+                        agent->Show();
+                    }
+                }
             }
         }
         catch (Exception ex)
@@ -277,17 +370,7 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         var addon = GetLookingForGroupAddon();
         if (hiddenOpenedByUs)
         {
-            if (addon != null)
-            {
-                try
-                {
-                    addon->Close(true);
-                }
-                catch (Exception ex)
-                {
-                    log.Warning(ex, "Failed to close hidden LookingForGroup addon");
-                }
-            }
+            CloseHiddenAddonAndResetAgent(addon);
         }
         else if (wasNativeOpenBeforeScan && addon != null)
         {
@@ -315,6 +398,10 @@ public sealed unsafe class PartyFinderScanner : IDisposable
             var agent = AgentLookingForGroup.Instance();
             if (agent == null)
                 return false;
+
+            var existing = GetLookingForGroupAddon();
+            if (agent->IsAgentActive() && (existing == null || !existing->IsVisible))
+                agent->Hide();
 
             agent->Show();
             return true;
@@ -469,92 +556,6 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         return true;
     }
 
-    /// <summary>
-    /// Logs and returns LookingForGroup UI diagnostics (tabs, page range, native buttons, pill status, events).
-    /// </summary>
-    public string BuildLookingForGroupDiagnostics(string? pillButtonSummary = null)
-    {
-        var sb = new StringBuilder();
-        var addon = GetLookingForGroupAddon();
-        if (addon == null)
-        {
-            const string msg = "[LFG Diag] LookingForGroup addon is not loaded (open Party Finder first).";
-            log.Information(msg);
-            StatusText = "Open native PF first to collect UI diagnostics.";
-            return msg;
-        }
-
-        var lfg = (AddonLookingForGroup*)addon;
-        GetRootSize(addon, out var rootW, out var rootH);
-        sb.AppendLine($"[LFG Diag] Addon ready={addon->IsReady}, visible={addon->IsVisible}, size=({rootW:0.0}x{rootH:0.0}), NodeListCount={addon->UldManager.NodeListCount}/{addon->UldManager.NodeListSize}, CategoryButtons={lfg->CategoryButtons.Length}");
-
-        if (!string.IsNullOrWhiteSpace(pillButtonSummary))
-            sb.AppendLine($"[LFG Diag] AdvPfButton: {pillButtonSummary}");
-
-        for (var i = 0; i < lfg->CategoryButtons.Length; i++)
-        {
-            var radio = lfg->CategoryButtons[i].Value;
-            if (radio == null)
-                continue;
-
-            var txt = radio->ButtonTextNode != null
-                ? radio->ButtonTextNode->NodeText.ExtractText()
-                : "<null>";
-            var cntTxt = i < lfg->CategoryCountTextNodes.Length && lfg->CategoryCountTextNodes[i].Value != null
-                ? lfg->CategoryCountTextNodes[i].Value->NodeText.ExtractText()
-                : "<null>";
-            sb.AppendLine($"[LFG Diag] Tab[{i}] text='{txt}' count='{cntTxt}' checked={radio->AtkComponentButton.IsChecked} enabled={radio->AtkComponentButton.IsEnabled}");
-        }
-
-        if (lfg->CurrentPageTextNode != null)
-            sb.AppendLine($"[LFG Diag] CurrentPageTextNode: '{lfg->CurrentPageTextNode->NodeText.ExtractText()}' vis={lfg->CurrentPageTextNode->IsVisible()}");
-
-        if (lfg->ResultsCountTextNode != null)
-            sb.AppendLine($"[LFG Diag] ResultsCountTextNode: '{lfg->ResultsCountTextNode->NodeText.ExtractText()}' vis={lfg->ResultsCountTextNode->IsVisible()}");
-
-        var nodes = CollectNodes(addon, IsHidingNativeWindow);
-        var hasPage = TryReadPageInfo(addon, out var pageInfo, nodes);
-        if (hasPage)
-            sb.AppendLine($"[LFG Diag] PageInfo parsed: {pageInfo.RangeStart}-{pageInfo.RangeEnd} (estPages={pageInfo.EstimatedTotalPages}, rangeFmt={pageInfo.IsRangeFormat}) left={pageInfo.LeftX:0.0} center=({pageInfo.CenterX:0.0},{pageInfo.CenterY:0.0})");
-        else
-            sb.AppendLine("[LFG Diag] No page range/fraction indicator text node matched.");
-
-        TryFindPageArrowButtons(addon, hasPage ? pageInfo : null, out var prevBtn, out var nextBtn, nodes);
-        sb.AppendLine($"[LFG Diag] PrevButton={DescribeButton(prevBtn)} | NextButton={DescribeButton(nextBtn)}");
-
-        if (TryFindRefreshButton(addon, out var refBtn, out var rx, out var ry, out var rw, out var rh, nodes))
-            sb.AppendLine($"[LFG Diag] RefreshButton={DescribeButton(refBtn)} pos=({rx:0.0},{ry:0.0}) size=({rw:0.0}x{rh:0.0})");
-        else
-            sb.AppendLine("[LFG Diag] RefreshButton not found.");
-
-        foreach (var entry in nodes)
-        {
-            if (entry.TextNode != null && entry.IsVisible)
-            {
-                var txt = entry.TextNode->NodeText.ExtractText();
-                if (!string.IsNullOrWhiteSpace(txt) &&
-                    (txt.Contains('-', StringComparison.Ordinal) ||
-                     txt.Contains('/', StringComparison.Ordinal) ||
-                     txt.Contains('(', StringComparison.Ordinal)))
-                {
-                    sb.AppendLine($"[LFG Diag] TextNode id={entry.Node->NodeId} ({entry.AbsX:0.0},{entry.AbsY:0.0}) {entry.Width:0}x{entry.Height:0} '{txt}'");
-                }
-            }
-
-            if (entry.Button != null && entry.IsVisible)
-            {
-                sb.AppendLine($"[LFG Diag] Button id={entry.Node->NodeId} en={entry.Button->IsEnabled} ({entry.AbsX:0.0},{entry.AbsY:0.0}) {entry.Width:0}x{entry.Height:0} evt=[{DescribeEvents(entry.Button)}]");
-            }
-        }
-
-        var report = sb.ToString();
-        foreach (var line in report.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            log.Information(line);
-
-        StatusText = "Copied LookingForGroup UI diagnostics to clipboard & dalamud.log.";
-        return report;
-    }
-
     private void OnReceiveListing(IPartyFinderListing listing, IPartyFinderListingEventArgs args)
     {
         try
@@ -604,8 +605,30 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         }
     }
 
+    private void OnLookingForGroupMutePre(AddonEvent type, AddonArgs args)
+    {
+        Volatile.Write(ref gameMainThreadId, Environment.CurrentManagedThreadId);
+        if (!IsHidingNativeWindow || !hiddenOpenedByUs)
+            return;
+
+        lifecycleMuteStackDepth++;
+        hiddenUiSoundMuteDepth++;
+        ExtendHiddenUiChromeTailMute();
+    }
+
+    private void OnLookingForGroupMutePost(AddonEvent type, AddonArgs args)
+    {
+        if (lifecycleMuteStackDepth <= 0)
+            return;
+
+        lifecycleMuteStackDepth--;
+        if (hiddenUiSoundMuteDepth > 0)
+            hiddenUiSoundMuteDepth--;
+    }
+
     private void OnLookingForGroupLifecycle(AddonEvent type, AddonArgs args)
     {
+        Volatile.Write(ref gameMainThreadId, Environment.CurrentManagedThreadId);
         if (!IsHidingNativeWindow || !hiddenOpenedByUs)
             return;
 
@@ -616,9 +639,94 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         addon->IsVisible = false;
     }
 
+    private void ExtendHiddenUiChromeTailMute()
+    {
+        var until = DateTimeOffset.UtcNow.Ticks + HiddenActionTailMuteTicks;
+        Interlocked.Exchange(ref suppressUiChromeUntilUtcTicks, until);
+    }
+
+    private HiddenUiSoundMuteScope BeginHiddenUiSoundMute(bool force = false)
+    {
+        if (force || (IsHidingNativeWindow && hiddenOpenedByUs))
+        {
+            hiddenUiSoundMuteDepth++;
+            ExtendHiddenUiChromeTailMute();
+            return new HiddenUiSoundMuteScope(this, true);
+        }
+
+        return default;
+    }
+
+    private readonly struct HiddenUiSoundMuteScope : IDisposable
+    {
+        private readonly PartyFinderScanner? owner;
+        private readonly bool active;
+
+        public HiddenUiSoundMuteScope(PartyFinderScanner owner, bool active)
+        {
+            this.owner = owner;
+            this.active = active;
+        }
+
+        public void Dispose()
+        {
+            if (active)
+            {
+                owner?.ExtendHiddenUiChromeTailMute();
+                if (hiddenUiSoundMuteDepth > 0)
+                    hiddenUiSoundMuteDepth--;
+            }
+        }
+    }
+
+    private byte PlaySoundEffectDetour(uint effectId, nint soundData1, nint soundData2, byte unk)
+    {
+        if (ShouldSuppressUiSound(effectId))
+        {
+            log.Debug("[SilentScan] Suppressed hidden PF UI sound effectId={EffectId} (depth={Depth}, state={State})",
+                effectId, hiddenUiSoundMuteDepth, State);
+            if (soundData1 != nint.Zero)
+                *(nint*)soundData1 = nint.Zero;
+            if (soundData2 != nint.Zero)
+                *(nint*)soundData2 = nint.Zero;
+            return 0;
+        }
+
+        return playSoundEffectHook!.Original(effectId, soundData1, soundData2, unk);
+    }
+
+    private bool ShouldSuppressUiSound(uint effectId)
+    {
+        // Inside our own synchronous hidden Show/Click/Close/Hide calls or LookingForGroup's own
+        // lifecycle callbacks, suppress ALL UI sound IDs unconditionally (ThreadStatic, no thread-ID gate needed).
+        if (hiddenUiSoundMuteDepth > 0)
+            return true;
+
+        var mainTid = Volatile.Read(ref gameMainThreadId);
+        if (mainTid == 0 || Environment.CurrentManagedThreadId != mainTid)
+            return false;
+
+        if (effectId is < 1 or > MaxSystemUiChromeSoundId)
+            return false;
+
+        // During deferred open/close frames or the 120ms post-action tail after hidden Show/Click/Refresh/Close,
+        // suppress system UI chrome IDs (1..36), leaving chat <se.1>..<se.16> (37..52), tells, and DF audio untouched.
+        if (IsHidingNativeWindow &&
+            hiddenOpenedByUs &&
+            State is ScanState.OpeningHidden or ScanState.Finishing)
+        {
+            return true;
+        }
+
+        return DateTimeOffset.UtcNow.Ticks <= Interlocked.Read(ref suppressUiChromeUntilUtcTicks);
+    }
+
     private void OnFrameworkUpdate(IFramework frameworkArg)
     {
+        Volatile.Write(ref gameMainThreadId, Environment.CurrentManagedThreadId);
         var now = DateTimeOffset.UtcNow;
+
+        UpdateLoginLifecycle(now);
 
         // Periodic stale & timer-expired listing cleanup (every 5s so 0:00 timers move promptly to Recently Ended)
         if ((now - lastPruneUtc).TotalSeconds >= 5)
@@ -628,7 +736,29 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         }
 
         if (State == ScanState.Idle)
+        {
+            if (pendingPostLoginScan && clientState.IsLoggedIn)
+            {
+                if (IsBusyLoadingOrCutscene())
+                {
+                    postLoginClearSinceUtc = DateTimeOffset.MinValue;
+                }
+                else
+                {
+                    if (postLoginClearSinceUtc == DateTimeOffset.MinValue)
+                        postLoginClearSinceUtc = now;
+
+                    if ((now - postLoginClearSinceUtc).TotalSeconds >= PostLoginSettleSeconds)
+                    {
+                        pendingPostLoginScan = false;
+                        if (shouldAutoScanOnLogin?.Invoke() == true)
+                            TryStartSilentScan();
+                    }
+                }
+            }
+
             return;
+        }
 
         // Hard safety timeout (25s) so multi-page scans cannot block native PF opening for too long
         if ((now - lastScanStartedUtc).TotalSeconds >= 25)
@@ -648,6 +778,28 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         switch (State)
         {
             case ScanState.OpeningHidden:
+                if (reopenAfterClosePending)
+                {
+                    if (addon == null || (now - stateEnteredUtc).TotalMilliseconds >= 350)
+                    {
+                        reopenAfterClosePending = false;
+                        var agent = AgentLookingForGroup.Instance();
+                        if (agent != null)
+                        {
+                            using (BeginHiddenUiSoundMute())
+                            {
+                                if (agent->IsAgentActive())
+                                    agent->Hide();
+                                agent->Show();
+                            }
+                        }
+
+                        stateEnteredUtc = now;
+                    }
+
+                    break;
+                }
+
                 if (addon != null && addon->IsReady)
                 {
                     if (IsHidingNativeWindow && hiddenOpenedByUs)
@@ -671,11 +823,23 @@ public sealed unsafe class PartyFinderScanner : IDisposable
                     }
                     else
                     {
+                        // When Other tab was already remembered as checked (switched == false),
+                        // explicitly trigger a refresh if Show() did not emit fresh listings yet.
+                        if (Volatile.Read(ref listingsReceivedThisScan) == 0)
+                            TriggerRefresh(addon, preferAgent: true);
+
                         State = ScanState.WaitingForBatch;
                         StatusText = "Scanning page 1...";
                     }
                 }
-                else if ((now - stateEnteredUtc).TotalSeconds >= 4.0)
+                else if (!reopenAttemptedThisScan && (now - stateEnteredUtc).TotalSeconds >= 1.8)
+                {
+                    reopenAttemptedThisScan = true;
+                    CloseHiddenAddonAndResetAgent(addon);
+                    reopenAfterClosePending = true;
+                    stateEnteredUtc = now;
+                }
+                else if ((now - stateEnteredUtc).TotalSeconds >= 6.0)
                 {
                     FinishScan("LookingForGroup addon did not become ready.");
                 }
@@ -690,14 +854,21 @@ public sealed unsafe class PartyFinderScanner : IDisposable
                 var quietMs = lastRecv == DateTimeOffset.MinValue ? double.MaxValue : (now - lastRecv).TotalMilliseconds;
                 var batchCount = Volatile.Read(ref listingsReceivedThisPage);
 
-                if (wasNativeOpenBeforeScan &&
-                    batchCount == 0 &&
+                if (batchCount == 0 &&
                     !refreshRetryAttemptedThisPage &&
-                    timeInState >= 1400 &&
+                    timeInState >= 1200 &&
                     addon != null)
                 {
                     refreshRetryAttemptedThisPage = true;
-                    TriggerRefresh(addon, preferAgent: false);
+                    if (!TriggerRefresh(addon, preferAgent: false) && config.SwitchToOtherTabDuringScan)
+                    {
+                        var agent = AgentLookingForGroup.Instance();
+                        if (agent != null)
+                        {
+                            using (BeginHiddenUiSoundMute())
+                                agent->RequestCategoryListings((byte)OtherCategoryTabIndex);
+                        }
+                    }
                 }
 
                 var maxBatchWaitMs = refreshRetryAttemptedThisPage ? 3200 : 2800;
@@ -859,17 +1030,7 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         var addon = GetLookingForGroupAddon();
         if (hiddenOpenedByUs)
         {
-            if (addon != null)
-            {
-                try
-                {
-                    addon->Close(true);
-                }
-                catch (Exception ex)
-                {
-                    log.Warning(ex, "Error closing hidden LookingForGroup addon");
-                }
-            }
+            CloseHiddenAddonAndResetAgent(addon);
         }
         else if (wasNativeOpenBeforeScan && addon != null)
         {
@@ -884,7 +1045,111 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         lastScanFinishedUtc = DateTimeOffset.UtcNow;
         StatusText = message;
         log.Debug("PF scan finished: {Message}", message);
+
+        if (LastScanListingCount > 0)
+        {
+            try
+            {
+                ScanCompleted?.Invoke(GetSnapshot());
+            }
+            catch (Exception ex)
+            {
+                log.Warning(ex, "Error in ScanCompleted listener");
+            }
+        }
     }
+
+    private void CloseHiddenAddonAndResetAgent(AtkUnitBase* addon)
+    {
+        using (BeginHiddenUiSoundMute(force: IsHidingNativeWindow))
+        {
+            // Close(true) (noSound) MUST run before AgentLookingForGroup.Hide(), because Hide()
+            // invokes Close(false) and plays SE 24 (window close) if the addon is still open.
+            if (addon != null)
+            {
+                try
+                {
+                    addon->Close(true);
+                }
+                catch (Exception ex)
+                {
+                    log.Warning(ex, "Error closing hidden LookingForGroup addon");
+                }
+            }
+
+            try
+            {
+                var agent = AgentLookingForGroup.Instance();
+                if (agent != null && agent->IsAgentActive())
+                    agent->Hide();
+            }
+            catch (Exception ex)
+            {
+                log.Debug(ex, "Error hiding AgentLookingForGroup");
+            }
+        }
+    }
+
+    private void UpdateLoginLifecycle(DateTimeOffset now)
+    {
+        var loggedIn = clientState.IsLoggedIn;
+        if (wasLoggedIn && !loggedIn)
+        {
+            wasLoggedIn = false;
+            pendingPostLoginScan = false;
+            postLoginClearSinceUtc = DateTimeOffset.MinValue;
+
+            if (IsScanning)
+                CancelScan();
+
+            lock (cacheLock)
+            {
+                listings.Clear();
+                recentlyEnded.Clear();
+                seenOtherIdsThisScan.Clear();
+            }
+
+            Interlocked.Exchange(ref lastListingReceivedUtcTicks, 0);
+            lastScanFinishedUtc = DateTimeOffset.MinValue;
+            Interlocked.Increment(ref dataVersion);
+            StatusText = "Logged out — waiting for login...";
+        }
+        else if (!wasLoggedIn && loggedIn)
+        {
+            wasLoggedIn = true;
+            pendingPostLoginScan = true;
+            postLoginClearSinceUtc = DateTimeOffset.MinValue;
+        }
+    }
+
+    public bool IsNativePfVisible()
+    {
+        var addon = GetLookingForGroupAddon();
+        return addon != null && addon->IsVisible && !IsHidingNativeWindow;
+    }
+
+    public bool CanRunBackgroundAutoScan()
+    {
+        if (!clientState.IsLoggedIn || IsScanning || CooldownSecondsRemaining > 0.1 || IsNativePfVisible())
+            return false;
+
+        if (IsBusyLoadingOrCutscene() ||
+            condition[ConditionFlag.InCombat] ||
+            condition[ConditionFlag.BoundByDuty] ||
+            condition[ConditionFlag.Crafting])
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool IsBusyLoadingOrCutscene() =>
+        condition[ConditionFlag.BetweenAreas] ||
+        condition[ConditionFlag.BetweenAreas51] ||
+        condition[ConditionFlag.OccupiedInCutSceneEvent] ||
+        condition[ConditionFlag.WatchingCutscene] ||
+        condition[ConditionFlag.WatchingCutscene78];
 
     private void MoveVanishedOtherListingsToRecentlyEnded(DateTimeOffset now)
     {
@@ -1037,6 +1302,7 @@ public sealed unsafe class PartyFinderScanner : IDisposable
     {
         try
         {
+            using var muteScope = BeginHiddenUiSoundMute();
             if (preferAgent)
             {
                 var agent = AgentLookingForGroup.Instance();
@@ -1078,6 +1344,7 @@ public sealed unsafe class PartyFinderScanner : IDisposable
     {
         try
         {
+            using var muteScope = BeginHiddenUiSoundMute();
             var lfg = (AddonLookingForGroup*)addon;
             var otherIndex = lfg->CategoryButtons.Length > OtherCategoryTabIndex
                 ? OtherCategoryTabIndex
@@ -1110,6 +1377,7 @@ public sealed unsafe class PartyFinderScanner : IDisposable
     {
         try
         {
+            using var muteScope = BeginHiddenUiSoundMute();
             return button != null && button->IsEnabled && ClickComponentButton(addon, button);
         }
         catch (Exception ex)
@@ -1336,35 +1604,6 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         }
 
         return null;
-    }
-
-    private static string DescribeButton(AtkComponentButton* btn)
-    {
-        if (btn == null)
-            return "<null>";
-
-        var id = btn->OwnerNode != null ? btn->OwnerNode->AtkResNode.NodeId : 0u;
-        var vis = btn->OwnerNode != null && IsEffectivelyVisible(&btn->OwnerNode->AtkResNode);
-        return $"id={id} vis={vis} en={btn->IsEnabled} evt=[{DescribeEvents(btn)}]";
-    }
-
-    private static string DescribeEvents(AtkComponentButton* btn)
-    {
-        if (btn == null)
-            return "none";
-
-        var evt = btn->OwnerNode != null ? btn->OwnerNode->AtkResNode.AtkEventManager.Event : null;
-        if (evt == null && btn->AtkResNode != null)
-            evt = btn->AtkResNode->AtkEventManager.Event;
-
-        if (evt == null)
-            return "none";
-
-        var parts = new List<string>(4);
-        for (var i = 0; evt != null && i < 8; i++, evt = evt->NextEvent)
-            parts.Add($"{evt->State.EventType}:{evt->Param}");
-
-        return string.Join(", ", parts);
     }
 
     private readonly record struct PageIndicatorInfo(

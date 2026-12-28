@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using AdvancedPartyFinder.Core.Ml;
 using AdvancedPartyFinder.Core.Models;
 using AdvancedPartyFinder.Core.Parsing;
 
@@ -15,6 +16,7 @@ public sealed class ParsedListingCache
         string HomeWorld,
         string CustomKey,
         string PreferredRegion,
+        bool UsedEncoder,
         ParsedListing Parsed);
 
     private readonly Dictionary<ulong, Entry> cache = new();
@@ -25,6 +27,7 @@ public sealed class ParsedListingCache
         RawPfListing raw,
         string customKey,
         string preferredRegion,
+        bool encoderAvailable,
         Func<RawPfListing, ParsedListing> parser)
     {
         if (cache.TryGetValue(raw.ListingId, out var entry) &&
@@ -32,7 +35,8 @@ public sealed class ParsedListingCache
             string.Equals(entry.CurrentWorld, raw.CurrentWorld, StringComparison.Ordinal) &&
             string.Equals(entry.HomeWorld, raw.HomeWorld, StringComparison.Ordinal) &&
             string.Equals(entry.CustomKey, customKey, StringComparison.Ordinal) &&
-            string.Equals(entry.PreferredRegion, preferredRegion, StringComparison.Ordinal))
+            string.Equals(entry.PreferredRegion, preferredRegion, StringComparison.Ordinal) &&
+            (entry.UsedEncoder || !encoderAvailable))
         {
             if (ReferenceEquals(entry.Parsed.Raw, raw))
                 return entry.Parsed;
@@ -49,6 +53,7 @@ public sealed class ParsedListingCache
             raw.HomeWorld,
             customKey,
             preferredRegion,
+            parsed.UsedEncoder,
             parsed);
         return parsed;
     }
@@ -81,44 +86,331 @@ public static class VenueConsolidator
         RegexOptions.Compiled,
         RegexTimeout);
 
+    private static readonly Regex ExplicitNonVenueLfgRegex = new(
+        @"^\s*(?:[\[\(\{][^\]\)\}]{1,32}[\]\)\}]\s*)*(?:lf|lfg|lfm)\b|\b(?:lf|looking\s+for)\s+(?:an?\s+)?(?:active\s+|casual\s+|chill\s+|new\s+)?(?:18\+\s+|21\+\s+)?(?:fc|free\s+company|static|raid\s+group|friends?|rp\s+partner)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
     public static ParsedListing ParseListing(
         RawPfListing raw,
         IEnumerable<CustomTagRule>? customRules = null,
-        string? preferredRegion = null)
+        string? preferredRegion = null,
+        IEncoderPredictionProvider? encoderProvider = null)
     {
         var norm = TextNormalizer.Normalize(raw.RawDescription);
         var fallbackWorld = !string.IsNullOrWhiteSpace(raw.CurrentWorld) ? raw.CurrentWorld : raw.HomeWorld;
+        var pred = encoderProvider is { IsEnabledAndReady: true }
+            ? encoderProvider.TryGetOrEnqueue(norm.NormalizedText)
+            : null;
+
+        if (pred is not null)
+            return BuildEncoderBackedParsedListing(raw, norm, fallbackWorld, preferredRegion, customRules, pred);
+
         var address = LocationParser.Parse(norm.NormalizedText, fallbackWorld, preferredRegion);
         var tags = KeywordTagger.ExtractTags(norm.NormalizedText, raw.RawDescription, customRules);
         var urls = KeywordTagger.ExtractUrls(norm.NormalizedText);
         var parsedSchedule = ScheduleParser.Parse(norm.NormalizedText);
         var scheduleHint = parsedSchedule?.RawText ?? KeywordTagger.ExtractScheduleHint(norm.NormalizedText);
         var name = VenueNameExtractor.Extract(norm, urls, address, raw.CreatorName);
+        var flavor = FlavorDescriptionExtractor.ExtractGenerousResidual(
+            norm.NormalizedText,
+            name,
+            bioSpans: null,
+            urls,
+            scheduleHint);
 
         return new ParsedListing
         {
             Raw = raw,
             NormalizedDescription = norm.NormalizedText,
             ExtractedName = name,
+            FlavorDescription = flavor,
             Address = address,
             Tags = tags,
             Urls = urls,
             ScheduleHint = scheduleHint,
             Schedule = parsedSchedule,
             HasBoxedText = norm.HadStylizedOrBoxedText,
+            EncoderIsVenue = null,
+            UsedEncoder = false,
         };
+    }
+
+    private static ParsedListing BuildEncoderBackedParsedListing(
+        RawPfListing raw,
+        NormalizationResult norm,
+        string fallbackWorld,
+        string? preferredRegion,
+        IEnumerable<CustomTagRule>? customRules,
+        EncoderModelPrediction pred)
+    {
+        var bioAddress = BioSpanAddressResolver.Resolve(pred.Spans, norm.NormalizedText, fallbackWorld, preferredRegion);
+        var address = bioAddress is { IsNavigable: true }
+            ? bioAddress
+            : (pred.IsVenue ? LocationParser.Parse(norm.NormalizedText, fallbackWorld, preferredRegion) : bioAddress);
+
+        var tags = KeywordTagger.MergeEncoderAndCustomTags(pred.Tags, norm.NormalizedText, customRules);
+
+        var urls = KeywordTagger.ExtractUrls(norm.NormalizedText).ToList();
+        var seenUrls = new HashSet<string>(urls, StringComparer.OrdinalIgnoreCase);
+        foreach (var sp in pred.Spans)
+        {
+            if (sp.Label == "URL" && sp.Text.Contains('.') && !sp.Text.Contains(' ') && seenUrls.Add(sp.Text.Trim()))
+                urls.Add(sp.Text.Trim());
+        }
+
+        var parsedSchedule = ScheduleParser.Parse(norm.NormalizedText);
+        string? bioTimeHint = null;
+        if (parsedSchedule is null)
+        {
+            var timeParts = pred.Spans
+                .Where(s => s.Label == "TIME" && !string.IsNullOrWhiteSpace(s.Text))
+                .Select(s => s.Text.Trim())
+                .ToList();
+            if (timeParts.Count > 0)
+                bioTimeHint = string.Join(" ", timeParts);
+        }
+
+        var scheduleHint = parsedSchedule?.RawText ?? bioTimeHint ?? KeywordTagger.ExtractScheduleHint(norm.NormalizedText);
+
+        var bioName = ExtractBestBioName(pred.Spans, norm.NormalizedText, norm);
+        var name = !string.IsNullOrWhiteSpace(bioName)
+            ? bioName
+            : VenueNameExtractor.Extract(norm, urls, address, raw.CreatorName);
+
+        var flavor = FlavorDescriptionExtractor.ExtractForEncoderListing(
+            norm.NormalizedText,
+            name,
+            pred,
+            urls,
+            scheduleHint);
+
+        return new ParsedListing
+        {
+            Raw = raw,
+            NormalizedDescription = norm.NormalizedText,
+            ExtractedName = name,
+            FlavorDescription = flavor,
+            Address = address,
+            Tags = tags,
+            Urls = urls,
+            ScheduleHint = scheduleHint,
+            Schedule = parsedSchedule,
+            HasBoxedText = norm.HadStylizedOrBoxedText,
+            EncoderIsVenue = pred.IsVenue,
+            UsedEncoder = true,
+        };
+    }
+
+    private static string? ExtractBestBioName(
+        IReadOnlyList<DecodedSpan> spans,
+        string normalizedText,
+        NormalizationResult norm)
+    {
+        const string trimChars = " \t|-–—•·★☆♥♡☀♦♣[](){}\u300C\u300D\u3010\u3011=<>♪♫\"'";
+
+        var firstIdx = -1;
+        for (var i = 0; i < spans.Count; i++)
+        {
+            if (spans[i].Label != "NAME")
+                continue;
+
+            var candidate = spans[i].Text.Trim(trimChars.ToCharArray());
+            if (candidate.Length >= 2)
+            {
+                firstIdx = i;
+                break;
+            }
+        }
+
+        if (firstIdx < 0)
+            return null;
+
+        var nameStart = spans[firstIdx].Start;
+        var nameEnd = spans[firstIdx].End;
+
+        // 1. Merge consecutive NAME spans separated only by whitespace or inline title connectors
+        for (var i = firstIdx + 1; i < spans.Count; i++)
+        {
+            if (spans[i].Label != "NAME")
+                break;
+
+            var gapStart = nameEnd;
+            var gapEnd = spans[i].Start;
+            if (gapEnd < gapStart || gapEnd - gapStart > 4)
+                break;
+
+            var gapOk = true;
+            for (var p = gapStart; p < gapEnd; p++)
+            {
+                var ch = normalizedText[p];
+                if (!char.IsWhiteSpace(ch) && ch is not ('&' or '-' or '/' or '\'' or '+' or '.'))
+                {
+                    gapOk = false;
+                    break;
+                }
+            }
+
+            if (!gapOk)
+                break;
+
+            nameEnd = spans[i].End;
+        }
+
+        // 2. If the NAME span sits inside a symmetric decorative marquee (e.g. ★DIV IDE★, 「The Black Diamond」),
+        // expand to the full framed title when no location/time/URL span overlaps the frame.
+        if (TryExpandToEnclosingMarquee(normalizedText, spans, nameStart, nameEnd, out var mStart, out var mEnd))
+        {
+            nameStart = mStart;
+            nameEnd = mEnd;
+        }
+
+        var cleaned = normalizedText[nameStart..nameEnd].Trim(trimChars.ToCharArray());
+        if (cleaned.Length < 2)
+            return null;
+
+        // 3. Preserve complete standalone boxed title if the encoder truncated a boxed phrase (e.g. boxed "DIV IDE" -> "DIV")
+        if (norm.BoxedSegments.Count > 0)
+        {
+            foreach (var boxed in norm.BoxedSegments)
+            {
+                if (boxed.Length <= cleaned.Length || boxed.Length > 42)
+                    continue;
+
+                if (boxed.StartsWith(cleaned + " ", StringComparison.OrdinalIgnoreCase) ||
+                    boxed.EndsWith(" " + cleaned, StringComparison.OrdinalIgnoreCase))
+                {
+                    var boxedIdx = normalizedText.IndexOf(boxed, StringComparison.OrdinalIgnoreCase);
+                    if (boxedIdx >= 0 && !HasNonNameDescSpanOverlap(spans, boxedIdx, boxedIdx + boxed.Length))
+                        return boxed;
+                }
+            }
+        }
+
+        return cleaned;
+    }
+
+    private static bool TryExpandToEnclosingMarquee(
+        string text,
+        IReadOnlyList<DecodedSpan> spans,
+        int nameStart,
+        int nameEnd,
+        out int expandedStart,
+        out int expandedEnd)
+    {
+        expandedStart = nameStart;
+        expandedEnd = nameEnd;
+
+        if (string.IsNullOrEmpty(text) || nameStart <= 0 || nameEnd > text.Length)
+            return false;
+
+        // Scan left up to 20 chars without crossing '|' or newline to find an opening marquee delimiter
+        var scanLimit = Math.Max(0, nameStart - 20);
+        var openIdx = -1;
+        var closeDelim = '\0';
+
+        for (var i = nameStart - 1; i >= scanLimit; i--)
+        {
+            var ch = text[i];
+            if (ch is '|' or '│' or '\r' or '\n')
+                break;
+
+            if (TryGetMarqueeCloseChar(ch, out var close))
+            {
+                openIdx = i;
+                closeDelim = close;
+                break;
+            }
+        }
+
+        if (openIdx < 0)
+            return false;
+
+        var maxClose = Math.Min(text.Length - 1, openIdx + 44);
+        var closeIdx = -1;
+        for (var i = Math.Max(nameEnd, openIdx + 2); i <= maxClose; i++)
+        {
+            var ch = text[i];
+            if (ch is '|' or '│' or '\r' or '\n')
+                break;
+
+            if (ch == closeDelim)
+            {
+                closeIdx = i;
+                break;
+            }
+        }
+
+        if (closeIdx <= nameEnd && openIdx >= nameStart - 1)
+            return false;
+        if (closeIdx < nameEnd)
+            return false;
+
+        var innerStart = openIdx + 1;
+        var innerEnd = closeIdx;
+        if (HasNonNameDescSpanOverlap(spans, innerStart, innerEnd))
+            return false;
+
+        var inner = text[innerStart..innerEnd].Trim();
+        if (inner.Length < 3 || inner.Length > 42)
+            return false;
+
+        var wordCount = inner.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        if (wordCount > 6)
+            return false;
+
+        expandedStart = innerStart;
+        expandedEnd = innerEnd;
+        return true;
+    }
+
+    private static bool TryGetMarqueeCloseChar(char open, out char close)
+    {
+        close = open switch
+        {
+            '★' => '★',
+            '☆' => '☆',
+            '♥' => '♥',
+            '♡' => '♡',
+            '☀' => '☀',
+            '♦' => '♦',
+            '♣' => '♣',
+            '♪' => '♪',
+            '=' => '=',
+            '「' => '」',
+            '『' => '』',
+            '【' => '】',
+            '《' => '》',
+            _ => '\0',
+        };
+        return close != '\0';
+    }
+
+    private static bool HasNonNameDescSpanOverlap(IReadOnlyList<DecodedSpan> spans, int start, int end)
+    {
+        foreach (var sp in spans)
+        {
+            if (sp.Label is "NAME" or "DESC")
+                continue;
+
+            if (sp.Start < end && sp.End > start)
+                return true;
+        }
+
+        return false;
     }
 
     public static IReadOnlyList<ConsolidatedVenue> Consolidate(
         IEnumerable<RawPfListing> rawListings,
         IEnumerable<CustomTagRule>? customRules = null,
         IEnumerable<string>? blacklistTerms = null,
-        string? preferredRegion = null)
+        string? preferredRegion = null,
+        IEncoderPredictionProvider? encoderProvider = null)
     {
         var parsed = new List<ParsedListing>();
         foreach (var raw in rawListings)
         {
-            var item = ParseListing(raw, customRules, preferredRegion);
+            var item = ParseListing(raw, customRules, preferredRegion, encoderProvider);
             if (KeywordTagger.IsBlacklisted(item.NormalizedDescription, blacklistTerms))
                 continue;
             parsed.Add(item);
@@ -132,10 +424,12 @@ public static class VenueConsolidator
         ParsedListingCache cache,
         IEnumerable<CustomTagRule>? customRules = null,
         IEnumerable<string>? blacklistTerms = null,
-        string? preferredRegion = null)
+        string? preferredRegion = null,
+        IEncoderPredictionProvider? encoderProvider = null)
     {
         var customKey = BuildCustomRulesKey(customRules);
         var normRegion = preferredRegion?.Trim() ?? string.Empty;
+        var encoderReady = encoderProvider is { IsEnabledAndReady: true };
         var activeIds = new HashSet<ulong>();
         var parsed = new List<ParsedListing>();
 
@@ -146,7 +440,8 @@ public static class VenueConsolidator
                 raw,
                 customKey,
                 normRegion,
-                r => ParseListing(r, customRules, preferredRegion));
+                encoderReady,
+                r => ParseListing(r, customRules, preferredRegion, encoderProvider));
 
             if (KeywordTagger.IsBlacklisted(item.NormalizedDescription, blacklistTerms))
                 continue;
@@ -382,6 +677,9 @@ public static class VenueConsolidator
             if (options.OnlyWithAddress && v.Address is not { IsNavigable: true })
                 return false;
 
+            if (options.HideNonVenues && !v.IsLikelyVenue)
+                return false;
+
             if (options.OnlyReachableRegions &&
                 !string.IsNullOrEmpty(options.PlayerHomeRegion) &&
                 !string.IsNullOrEmpty(v.PrimaryRegion) &&
@@ -453,23 +751,17 @@ public static class VenueConsolidator
 
         return options.SortMode switch
         {
-            VenueSortMode.MostShouters => filtered
-                .OrderByDescending(v => v.ShouterCount)
-                .ThenByDescending(v => v.LastSeenUtc)
-                .ThenBy(v => v.DisplayName, StringComparer.OrdinalIgnoreCase)
+            VenueSortMode.NameAscending => filtered
+                .OrderBy(v => v.DisplayName, StringComparer.OrdinalIgnoreCase)
                 .ToList(),
             VenueSortMode.OpenNowFirst => filtered
                 .OrderBy(v => v.Schedule?.GetSortRank(now) ?? 4)
                 .ThenBy(v => v.Schedule?.StartUtc ?? DateTimeOffset.MaxValue)
-                .ThenByDescending(v => v.ShouterCount)
                 .ThenBy(v => v.DisplayName, StringComparer.OrdinalIgnoreCase)
                 .ToList(),
             VenueSortMode.RecentlySeen => filtered
                 .OrderByDescending(v => v.LastSeenUtc)
-                .ThenByDescending(v => v.ShouterCount)
-                .ToList(),
-            VenueSortMode.NameAscending => filtered
-                .OrderBy(v => v.DisplayName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(v => v.DisplayName, StringComparer.OrdinalIgnoreCase)
                 .ToList(),
             VenueSortMode.WorldAscending => filtered
                 .OrderBy(v => string.IsNullOrEmpty(v.PrimaryWorld) ? "zzz" : v.PrimaryWorld, StringComparer.OrdinalIgnoreCase)
@@ -477,9 +769,11 @@ public static class VenueConsolidator
                 .ToList(),
             VenueSortMode.TimeRemainingDescending => filtered
                 .OrderByDescending(v => v.GetEffectiveMaxSecondsRemaining(now))
-                .ThenByDescending(v => v.ShouterCount)
+                .ThenBy(v => v.DisplayName, StringComparer.OrdinalIgnoreCase)
                 .ToList(),
-            _ => filtered.ToList(),
+            _ => filtered
+                .OrderBy(v => v.DisplayName, StringComparer.OrdinalIgnoreCase)
+                .ToList(),
         };
     }
 
@@ -517,6 +811,11 @@ public static class VenueConsolidator
             ?? group.Select(x => x.ScheduleHint).FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
 
         var bestName = SelectBestDisplayName(group);
+        var bestFlavor = group
+            .Select(x => x.FlavorDescription)
+            .Where(d => !string.IsNullOrWhiteSpace(d))
+            .OrderByDescending(d => d.Length)
+            .FirstOrDefault() ?? string.Empty;
 
         var primaryWorld = bestAddress?.World
                            ?? group.Select(x => x.Raw.CurrentWorld).FirstOrDefault(w => !string.IsNullOrWhiteSpace(w))
@@ -540,9 +839,10 @@ public static class VenueConsolidator
                 ? $"url:{NormalizeUrlKey(mergedUrls[0])}"
                 : $"name:{bestName.ToLowerInvariant()}|{primary.Raw.CurrentWorld.ToLowerInvariant()}";
 
-        var searchParts = new List<string>(group.Count * 4 + 8)
+        var searchParts = new List<string>(group.Count * 4 + 9)
         {
             bestName,
+            bestFlavor,
             bestAddress?.DisplayString ?? string.Empty,
             primaryWorld,
             primaryDc,
@@ -560,10 +860,34 @@ public static class VenueConsolidator
             searchParts.Add(shouter.Raw.CurrentWorld);
         }
 
+        var hasVenueAnchor = bestAddress is not null ||
+                             mergedUrls.Count > 0 ||
+                             bestParsedSchedule is not null ||
+                             !string.IsNullOrWhiteSpace(bestSchedule);
+
+        var isExplicitNonVenueLfg = false;
+        if (bestAddress is null)
+        {
+            try
+            {
+                isExplicitNonVenueLfg = ExplicitNonVenueLfgRegex.IsMatch(primary.NormalizedDescription);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                isExplicitNonVenueLfg = false;
+            }
+        }
+
+        var anyEncoder = group.Any(x => x.EncoderIsVenue.HasValue);
+        var isLikelyVenue = anyEncoder
+            ? group.Any(x => x.EncoderIsVenue == true)
+            : (hasVenueAnchor && !isExplicitNonVenueLfg);
+
         return new ConsolidatedVenue
         {
             ConsolidationKey = consolidationKey,
             DisplayName = bestName,
+            FlavorDescription = bestFlavor,
             PrimaryNormalizedDescription = primary.NormalizedDescription,
             PrimaryRawDescription = primary.Raw.RawDescription,
             PrimaryListingId = primary.Raw.ListingId,
@@ -583,6 +907,7 @@ public static class VenueConsolidator
             LastSeenUtc = group.Max(x => x.Raw.LastSeenUtc),
             MaxSecondsRemaining = group.Max(x => x.Raw.SecondsRemaining),
             IsOtherCategory = group.Any(x => x.Raw.IsOtherCategory),
+            IsLikelyVenue = isLikelyVenue,
             SearchBlob = string.Join(' ', searchParts).ToLowerInvariant(),
         };
     }

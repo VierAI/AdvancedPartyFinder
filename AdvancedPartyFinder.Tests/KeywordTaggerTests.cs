@@ -205,4 +205,27 @@ public sealed class KeywordTaggerTests
         TestAssert.Contains("NSFW", parenBoth);
         TestAssert.Contains("SFW", parenBoth);
     }
+
+    [Fact]
+    public void DetectsSyncTagWithoutFantasyMagicOrDjFalsePositives()
+    {
+        var wifiTags = KeywordTagger.ExtractTags(
+            "Come Hang! WI-FI is on! HipHop vibes right now. See you @ Siren Goblet W7 P17",
+            "Come Hang! WI-FI is on! HipHop vibes right now. See you @ Siren Goblet W7 P17");
+        TestAssert.Contains("Sync", wifiTags);
+        TestAssert.False(wifiTags.Contains("DJ"));
+
+        var syncShellTags = KeywordTagger.ExtractTags("Chill lounge with Syncshell & Lightless active!", "Chill lounge with Syncshell & Lightless active!");
+        TestAssert.Contains("Sync", syncShellTags);
+        TestAssert.False(syncShellTags.Contains("DJ"));
+
+        var magicOnTags = KeywordTagger.ExtractTags("Cozy bathhouse! Magic is on! Free magic code on carrd.", "Cozy bathhouse! Magic is on! Free magic code on carrd.");
+        TestAssert.Contains("Sync", magicOnTags);
+
+        // Fantasy RP phrases and band names must NOT false-positive as Sync
+        var fantasyTags = KeywordTagger.ExtractTags(
+            "[18+ RP/AFK] Mangiamo, a magical kitchen! BAD MAGIC is on stage! Nightmare theme!",
+            "[18+ RP/AFK] Mangiamo, a magical kitchen! BAD MAGIC is on stage! Nightmare theme!");
+        TestAssert.False(fantasyTags.Contains("Sync"), "Fantasy/band 'magical' / 'BAD MAGIC' / 'Nightmare' must not trigger Sync.");
+    }
 }
