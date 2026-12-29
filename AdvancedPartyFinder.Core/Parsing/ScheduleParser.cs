@@ -432,7 +432,10 @@ public static class ScheduleParser
                 return new DateParseInfo(m.Value.Trim(), true, mon, day, null, null, null, false);
         }
 
-        // 5. Day of week: SAT, MON, Saturday, etc.
+        // 5. Day of week (including multi-day lists like "Wed/Thur/Friday" -> pick today or soonest upcoming day)
+        DateParseInfo? bestDow = null;
+        var bestOffset = int.MaxValue;
+        var todayDow = DateTimeOffset.UtcNow.DayOfWeek;
         foreach (Match m in DayOfWeekRegex.Matches(text))
         {
             var token = m.Groups["dow"].Value;
@@ -446,8 +449,16 @@ public static class ScheduleParser
             if (!isFullWord && !isDelimiterBounded && string.Equals(token, "sun", StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            return new DateParseInfo(m.Value.Trim(), false, null, null, null, null, dow, isFullWord || isDelimiterBounded);
+            var dayOffset = ((int)dow - (int)todayDow + 7) % 7;
+            if (dayOffset < bestOffset)
+            {
+                bestOffset = dayOffset;
+                bestDow = new DateParseInfo(m.Value.Trim(), false, null, null, null, null, dow, isFullWord || isDelimiterBounded);
+            }
         }
+
+        if (bestDow is not null)
+            return bestDow;
 
         return null;
     }

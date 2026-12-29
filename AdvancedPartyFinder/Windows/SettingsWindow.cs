@@ -178,13 +178,6 @@ public sealed class SettingsWindow : Window
             changed = true;
         }
 
-        var onlyReachable = config.OnlyReachableRegionsByDefault;
-        if (ImGui.Checkbox("Default filter: Reachable regions only", ref onlyReachable))
-        {
-            config.OnlyReachableRegionsByDefault = onlyReachable;
-            changed = true;
-        }
-
         var hideNonVenues = config.HideNonVenuesByDefault;
         if (ImGui.Checkbox("Default filter: Hide non-venues (no location, time, or web link)", ref hideNonVenues))
         {

@@ -151,8 +151,71 @@ public sealed class WebFetchGuardTests
         TestAssert.Equal(800, gw);
         TestAssert.Equal(400, gh);
 
+        // BMP with int.MinValue height is safely rejected without OverflowException
+        var badBmp = new byte[26];
+        badBmp[0] = (byte)'B';
+        badBmp[1] = (byte)'M';
+        BinaryPrimitives.WriteUInt32LittleEndian(badBmp.AsSpan(14, 4), 40);
+        BinaryPrimitives.WriteInt32LittleEndian(badBmp.AsSpan(18, 4), 100);
+        BinaryPrimitives.WriteInt32LittleEndian(badBmp.AsSpan(22, 4), int.MinValue);
+        TestAssert.False(WebFetchGuard.TryValidateImageDimensions(badBmp, out _, out _));
+
         // Garbage / truncated rejected
         TestAssert.False(WebFetchGuard.TryValidateImageDimensions(new byte[] { 1, 2, 3, 4 }, out _, out _));
+    }
+
+    [Fact]
+    public void ParsesParseAuditFixes_EulmoreBeehive_DynRaffle_CrossDcGuard_AndCleanDescriptions()
+    {
+        // 1. Eulmore (The Beehive) outdoor spot
+        var beehive = AdvancedPartyFinder.Core.Parsing.LocationParser.Parse(
+            "DEC 31 NYE BASH | 10p-4a ET | Glam Contest | Crystal•Malboro•Eulmore•Beehive | 600M+ in raffles",
+            fallbackWorld: "Golem",
+            preferredRegion: "NA");
+        TestAssert.NotNull(beehive);
+        TestAssert.True(beehive!.IsOutdoor);
+        TestAssert.Equal("Malboro", beehive.World);
+        TestAssert.Equal("Eulmore (The Beehive)", beehive.OutdoorLocationName);
+        TestAssert.Equal("Eulmore", beehive.LifestreamAetheryte);
+
+        // 2. DYN, RAFFLE, GOB, W1 P43 -> Rafflesia (NOT shouter's Primal/Behemoth*)
+        var dynRaffle = AdvancedPartyFinder.Core.Parsing.LocationParser.Parse(
+            "PRISTINE MOONLIGHT @7PM EST | LADY RIN, BUNNY, VALKIA, DEYA | DYN, RAFFLE, GOB, W1 P43",
+            fallbackWorld: "Behemoth",
+            preferredRegion: "NA");
+        TestAssert.NotNull(dynRaffle);
+        TestAssert.Equal("Rafflesia", dynRaffle!.World);
+        TestAssert.False(dynRaffle.WorldWasInferred);
+        TestAssert.Equal("Rafflesia · Goblet · W1 P43", dynRaffle.DisplayString);
+
+        // 3. Cross-DC fallback guard: explicit DYN without world does NOT infer Primal/Behemoth*
+        var crossDc = AdvancedPartyFinder.Core.Parsing.LocationParser.Parse(
+            "OPEN TONIGHT | DYN, GOB, W1 P43",
+            fallbackWorld: "Behemoth",
+            preferredRegion: "NA");
+        TestAssert.NotNull(crossDc);
+        TestAssert.Equal(string.Empty, crossDc!.World);
+
+        // 4. Standalone "raffles" does NOT resolve as Rafflesia
+        TestAssert.False(AdvancedPartyFinder.Core.Parsing.WorldCatalog.TryResolveToken("raffles", out _));
+        TestAssert.False(AdvancedPartyFinder.Core.Parsing.WorldCatalog.TryResolveToken("raffle", out _));
+
+        // 5. Multi-bracket & short-prose FlavorDescription trimming (C2, C6, #2)
+        var c2 = AdvancedPartyFinder.Core.Parsing.FlavorDescriptionExtractor.ExtractGenerousResidual(
+            "{Aether}[18+] The Siren's Hideout - Come, bring your woes and let them wash away in the waters. Cact - Gob - W28 - P54",
+            "The Siren's Hideout",
+            bioSpans: null,
+            urls: Array.Empty<string>(),
+            scheduleHint: null);
+        TestAssert.True(c2.StartsWith("Come, bring your woes", StringComparison.Ordinal), $"Unexpected C2 desc: '{c2}'");
+
+        var c6 = AdvancedPartyFinder.Core.Parsing.FlavorDescriptionExtractor.ExtractGenerousResidual(
+            "THE SIGIL Latin Night|4 DJ/ bar/gamba|Primal/Famfrit/Goblet/W26/P60|8pm-12am est",
+            "THE SIGIL Latin Night",
+            bioSpans: null,
+            urls: Array.Empty<string>(),
+            scheduleHint: "8pm-12am est");
+        TestAssert.Equal("4 DJ/ bar/gamba", c6);
     }
 
     [Fact]

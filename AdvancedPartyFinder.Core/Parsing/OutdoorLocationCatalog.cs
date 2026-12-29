@@ -43,6 +43,7 @@ public static class OutdoorLocationCatalog
         Rule("Ruby Sea (Onokoro)", "Onokoro", @"\bonokoro\b"),
         Rule("Ruby Sea (Tamamizu)", "Tamamizu", @"\btamamizu\b"),
         Rule("Ishgard (Firmament)", "Foundation", @"\b(?:the\s+)?firmament\b"),
+        Rule("Eulmore (The Beehive)", "Eulmore", @"\b(?:the\s+)?beehive\b|\beulmore\b"),
         Rule("Solution Nine (True Vue)", "Solution Nine", @"\btrue\s+vue\b"),
         Rule("Solution Nine (Nexus Arcade)", "Solution Nine", @"\bnexus\s+arcade\b"),
     ];

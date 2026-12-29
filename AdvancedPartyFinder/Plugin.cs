@@ -48,6 +48,7 @@ public sealed class Plugin : IDalamudPlugin
         IObjectTable objectTable,
         ICondition condition,
         IChatGui chatGui,
+        IKeyState keyState,
         IPluginLog log)
     {
         this.pluginInterface = pluginInterface;
@@ -87,6 +88,7 @@ public sealed class Plugin : IDalamudPlugin
 
         this.mainWindow = new MainWindow(
             pluginInterface.UiBuilder,
+            keyState,
             scanner,
             encoderService,
             webDirectoryService,
@@ -98,7 +100,6 @@ public sealed class Plugin : IDalamudPlugin
             SaveConfig,
             () => playerState.HomeWorld.ValueNullable?.Name.ExtractText() ?? string.Empty);
         mainWinRef = this.mainWindow;
-
 
         this.nativePfButton = new NativeStyledPfButton(
             gameGui,

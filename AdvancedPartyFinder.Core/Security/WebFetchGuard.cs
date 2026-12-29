@@ -315,7 +315,10 @@ public static class WebFetchGuard
             if (dibSize >= 40)
             {
                 width = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(18, 4));
-                height = Math.Abs(BinaryPrimitives.ReadInt32LittleEndian(data.Slice(22, 4)));
+                var rawHeight = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(22, 4));
+                if (rawHeight == int.MinValue)
+                    return false;
+                height = Math.Abs(rawHeight);
                 return width > 0 && height > 0;
             }
 

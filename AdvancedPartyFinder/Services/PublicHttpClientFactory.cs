@@ -13,13 +13,14 @@ namespace AdvancedPartyFinder.Services;
 /// </summary>
 public static class PublicHttpClientFactory
 {
-    public const string DefaultUserAgent = "AdvancedPartyFinder/0.9.2.1 (Dalamud)";
+    public const string DefaultUserAgent = "AdvancedPartyFinder/0.9.4 (Dalamud)";
 
     public static SocketsHttpHandler CreatePinnedPublicHandler()
     {
         return new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
+            UseProxy = false,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             ConnectTimeout = TimeSpan.FromSeconds(5),
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),

@@ -15,6 +15,49 @@ public static partial class LocationParser
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
+    private static readonly Regex DynamisRaffleWorldRegex = new(
+        @"\b(?:dynamis|dyna|dyn)\b[^\p{L}\p{N}]{1,6}\braffle\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex ExplicitDataCenterRegex = new(
+        @"\b(?<dc>aether|aeth|primal|prim|crystal|crys|dynamis|dyna|dyn|chaos|light|materia|elemental|gaia|mana|meteor)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    internal static string? TryExtractExplicitDataCenter(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return null;
+
+        try
+        {
+            var m = ExplicitDataCenterRegex.Match(text);
+            if (!m.Success)
+                return null;
+
+            return m.Groups["dc"].Value.ToLowerInvariant() switch
+            {
+                "aether" or "aeth" => "Aether",
+                "primal" or "prim" => "Primal",
+                "crystal" or "crys" => "Crystal",
+                "dynamis" or "dyna" or "dyn" => "Dynamis",
+                "chaos" => "Chaos",
+                "light" => "Light",
+                "materia" => "Materia",
+                "elemental" => "Elemental",
+                "gaia" => "Gaia",
+                "mana" => "Mana",
+                "meteor" => "Meteor",
+                _ => null,
+            };
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return null;
+        }
+    }
+
     private static readonly Regex TokenSplitRegex = new(@"[^\p{L}\p{N}]+", RegexOptions.Compiled, RegexTimeout);
 
     // Pattern 1: Explicit Ward + Plot (EN + FR Secteur/Terrain + DE Bezirk/Grundstück, or compact W27P13)
@@ -181,15 +224,27 @@ public static partial class LocationParser
             worldInfo = splitWorld;
         }
 
+        // Contextual Dynamis + "Raffle" shorthand (e.g. "DYN, RAFFLE, GOB, W1 P43" -> Rafflesia)
+        if (worldInfo is null && SafeIsMatch(DynamisRaffleWorldRegex, $"{beforeText} {afterText}") &&
+            WorldCatalog.TryGetExact("Rafflesia", out var rafflesia))
+        {
+            worldInfo = rafflesia;
+        }
+
         // If world wasn't in the local window, check the whole ad (exact/alias only without glued-suffix noise)
         if (worldInfo is null)
             worldInfo = FindWorld(scrubbed, string.Empty, matchedDistrictToken, preferredRegion, strictWholeScan: true);
 
         if (worldInfo is null && !string.IsNullOrWhiteSpace(fallbackWorld) &&
-            WorldCatalog.TryGetExact(fallbackWorld, out var fb))
+            WorldCatalog.TryGetExact(fallbackWorld, out var fb) && fb is not null)
         {
-            worldInfo = fb;
-            worldWasInferred = true;
+            // Never infer a fallback world from a different Data Center if the ad explicitly names another DC (e.g. "DYN" while shouter is on Primal/Behemoth)
+            var explicitDc = TryExtractExplicitDataCenter($"{beforeText} {afterText}") ?? TryExtractExplicitDataCenter(scrubbed);
+            if (string.IsNullOrEmpty(explicitDc) || string.Equals(explicitDc, fb.DataCenter, StringComparison.OrdinalIgnoreCase))
+            {
+                worldInfo = fb;
+                worldWasInferred = true;
+            }
         }
 
         if (district == HousingDistrict.Unknown && worldInfo is null)
@@ -258,7 +313,7 @@ public static partial class LocationParser
         var worldWasInferred = false;
 
         if (worldInfo is null && !string.IsNullOrWhiteSpace(fallbackWorld) &&
-            WorldCatalog.TryGetExact(fallbackWorld, out var fb))
+            WorldCatalog.TryGetExact(fallbackWorld, out var fb) && fb is not null)
         {
             // When inferring the world from the shouter, require an event/venue/schedule signal
             if (!OutdoorLocationCatalog.HasEventOrVenueSignal(scrubbed) &&

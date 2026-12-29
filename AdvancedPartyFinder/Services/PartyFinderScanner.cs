@@ -1606,6 +1606,35 @@ public sealed unsafe class PartyFinderScanner : IDisposable
         return null;
     }
 
+    private static string DescribeButton(AtkComponentButton* btn)
+    {
+        if (btn == null)
+            return "<null>";
+
+        var id = btn->OwnerNode != null ? btn->OwnerNode->AtkResNode.NodeId : 0u;
+        var vis = btn->OwnerNode != null && IsEffectivelyVisible(&btn->OwnerNode->AtkResNode);
+        return $"id={id} vis={vis} en={btn->IsEnabled} evt=[{DescribeEvents(btn)}]";
+    }
+
+    private static string DescribeEvents(AtkComponentButton* btn)
+    {
+        if (btn == null)
+            return "none";
+
+        var evt = btn->OwnerNode != null ? btn->OwnerNode->AtkResNode.AtkEventManager.Event : null;
+        if (evt == null && btn->AtkResNode != null)
+            evt = btn->AtkResNode->AtkEventManager.Event;
+
+        if (evt == null)
+            return "none";
+
+        var parts = new List<string>(4);
+        for (var i = 0; evt != null && i < 8; i++, evt = evt->NextEvent)
+            parts.Add($"{evt->State.EventType}:{evt->Param}");
+
+        return string.Join(", ", parts);
+    }
+
     private readonly record struct PageIndicatorInfo(
         int RangeStart,
         int RangeEnd,

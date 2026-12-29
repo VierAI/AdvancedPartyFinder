@@ -159,9 +159,14 @@ public static class VenueConsolidator
         EncoderModelPrediction pred)
     {
         var bioAddress = BioSpanAddressResolver.Resolve(pred.Spans, norm.NormalizedText, fallbackWorld, preferredRegion);
-        var address = bioAddress is { IsNavigable: true }
-            ? bioAddress
-            : (LocationParser.Parse(norm.NormalizedText, fallbackWorld, preferredRegion) ?? bioAddress);
+        var regexAddress = LocationParser.Parse(norm.NormalizedText, fallbackWorld, preferredRegion);
+        VenueAddress? address;
+        if (bioAddress is { IsNavigable: true, WorldWasInferred: false })
+            address = bioAddress;
+        else if (regexAddress is { IsNavigable: true, WorldWasInferred: false })
+            address = regexAddress;
+        else
+            address = bioAddress is { IsNavigable: true } ? bioAddress : (regexAddress ?? bioAddress);
 
         var tags = KeywordTagger.MergeEncoderAndCustomTags(pred.Tags, norm.NormalizedText, customRules);
 
@@ -287,6 +292,14 @@ public static class VenueConsolidator
         var cleaned = normalizedText[nameStart..nameEnd].Trim(trimChars.ToCharArray());
         if (cleaned.Length < 2)
             return null;
+
+        // Capitalize leading lowercase "the " on multi-word capitalized venue names (e.g. "the Dewbell Cafe" -> "The Dewbell Cafe")
+        if (cleaned.Length > 5 &&
+            cleaned.StartsWith("the ", StringComparison.Ordinal) &&
+            char.IsUpper(cleaned[4]))
+        {
+            cleaned = "The " + cleaned[4..];
+        }
 
         // 3. Preserve complete standalone boxed title if the encoder truncated a boxed phrase (e.g. boxed "DIV IDE" -> "DIV"),
         // OR snap back to the boxed title if the encoder overshot mid-phrase into non-boxed theme text (e.g. "[ELUDED ECSTASY] Best Glams 2026" -> "ELUDED ECSTASY").
@@ -1262,7 +1275,7 @@ public static class VenueConsolidator
             if (options.HideNonVenues && !v.IsLikelyVenue)
                 return false;
 
-            if (options.OnlyReachableRegions &&
+            if ((options.OnlyReachableRegions || v.IsWebOnly) &&
                 !string.IsNullOrEmpty(options.PlayerHomeRegion) &&
                 !string.IsNullOrEmpty(v.PrimaryRegion) &&
                 !WorldCatalog.CanTravelBetweenRegions(options.PlayerHomeRegion, v.PrimaryRegion))

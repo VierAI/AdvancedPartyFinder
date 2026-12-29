@@ -39,7 +39,6 @@ public sealed class Configuration : IPluginConfiguration
     public bool EnableWebVenueDirectories { get; set; } = true;
     public WebVenueDisplayMode WebVenueMode { get; set; } = WebVenueDisplayMode.EnrichOnly;
 
-
     // User-customizable keyword tags & blacklist (empty initializers prevent Newtonsoft.Json ObjectCreationHandling.Auto duplicates)
     public bool SeededDefaultExamples { get; set; } = false;
     public List<CustomTagRule> CustomTags { get; set; } = [];
@@ -152,7 +151,6 @@ public sealed class Configuration : IPluginConfiguration
             Version = 3;
             migrated = true;
         }
-
 
         return migrated;
     }

@@ -104,15 +104,20 @@ public static class BioSpanAddressResolver
 
         if (string.IsNullOrEmpty(worldName) && !string.IsNullOrWhiteSpace(fallbackWorld))
         {
-            worldWasInferred = true;
+            var explicitDc = LocationParser.TryExtractExplicitDataCenter(normalizedText);
             if (WorldCatalog.TryResolveToken(fallbackWorld.Trim(), out var fbInfo, preferredRegion: preferredRegion) && fbInfo is not null)
             {
-                worldName = fbInfo.Name;
-                dc = fbInfo.DataCenter;
-                region = fbInfo.Region;
+                if (string.IsNullOrEmpty(explicitDc) || string.Equals(explicitDc, fbInfo.DataCenter, StringComparison.OrdinalIgnoreCase))
+                {
+                    worldWasInferred = true;
+                    worldName = fbInfo.Name;
+                    dc = fbInfo.DataCenter;
+                    region = fbInfo.Region;
+                }
             }
-            else
+            else if (string.IsNullOrEmpty(explicitDc))
             {
+                worldWasInferred = true;
                 worldName = fallbackWorld.Trim();
             }
         }

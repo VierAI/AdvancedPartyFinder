@@ -1,11 +1,13 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.ClientState.Keys;
 using Dalamud.Interface;
 using Dalamud.Interface.GameFonts;
 using Dalamud.Interface.ManagedFontAtlas;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Windowing;
+using Dalamud.Plugin.Services;
 using Dalamud.Utility;
 using AdvancedPartyFinder.Core.Consolidation;
 using AdvancedPartyFinder.Core.Models;
@@ -17,6 +19,7 @@ namespace AdvancedPartyFinder.Windows;
 public sealed class MainWindow : Window, IDisposable
 {
     private readonly IUiBuilder uiBuilder;
+    private readonly IKeyState keyState;
     private readonly PartyFinderScanner scanner;
     private readonly ApfEncoderService encoderService;
     private readonly WebVenueDirectoryService webDirectoryService;
@@ -72,23 +75,25 @@ public sealed class MainWindow : Window, IDisposable
     private string cachedWorldsDcKey = "\u0000";
     private IReadOnlyList<string> cachedAllTagNames = Array.Empty<string>();
     private string? selectedVenueKey;
-    private bool scrollToSelectedPending;
+    private int detailOpenedFrame = -1;
 
-    // In-window sub-window overlays (Settings & Banner Lightbox)
+    // In-window sub-window overlays (Settings, Venue Details & Full-Window Banner Lightbox)
     private bool showSettingsOverlay;
     private int settingsOpenedFrame = -1;
     private string? activeLightboxUrl;
-    private string? activeLightboxTitle;
     private int lightboxOpenedFrame = -1;
 
     private string? pendingConfirmUrl;
     private string? pendingConfirmHost;
     private bool openConfirmUrlPopup;
+    private bool closeConfirmPopupOnEsc;
+    private bool wasEscapeDown;
 
     public int ConsolidatedVenueCount => allVenues.Count;
 
     public MainWindow(
         IUiBuilder uiBuilder,
+        IKeyState keyState,
         PartyFinderScanner scanner,
         ApfEncoderService encoderService,
         WebVenueDirectoryService webDirectoryService,
@@ -104,6 +109,7 @@ public sealed class MainWindow : Window, IDisposable
             ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse)
     {
         this.uiBuilder = uiBuilder;
+        this.keyState = keyState;
         this.scanner = scanner;
         this.encoderService = encoderService;
         this.webDirectoryService = webDirectoryService;
@@ -116,7 +122,6 @@ public sealed class MainWindow : Window, IDisposable
         this.getHomeWorld = getHomeWorld;
 
         filterOptions.OnlyOtherCategory = config.OnlyOtherCategoryByDefault;
-        filterOptions.OnlyReachableRegions = config.OnlyReachableRegionsByDefault;
         filterOptions.HideNonVenues = config.HideNonVenuesByDefault;
         filterOptions.RequireAllSelectedTags = config.RequireAllSelectedTags;
         foreach (var hidden in config.PermanentlyHiddenVenueKeys)
@@ -124,6 +129,7 @@ public sealed class MainWindow : Window, IDisposable
 
         Size = new Vector2(1220, 720);
         SizeCondition = ImGuiCond.FirstUseEver;
+        RespectCloseHotkey = false;
         SizeConstraints = new WindowSizeConstraints
         {
             MinimumSize = new Vector2(780, 480),
@@ -142,13 +148,17 @@ public sealed class MainWindow : Window, IDisposable
         if (!showSettingsOverlay)
             settingsOpenedFrame = ImGui.GetFrameCount();
         showSettingsOverlay = true;
+        BringToFront();
     }
 
     public void ToggleSettingsOverlay()
     {
         showSettingsOverlay = !showSettingsOverlay;
         if (showSettingsOverlay)
+        {
             settingsOpenedFrame = ImGui.GetFrameCount();
+            BringToFront();
+        }
     }
 
     public void NotifyConfigChanged()
@@ -163,9 +173,25 @@ public sealed class MainWindow : Window, IDisposable
         filterVersion++;
     }
 
+    public override void PreOpenCheck()
+    {
+        // Keep RespectCloseHotkey false during DrawInternal so Dalamud's WindowHost never closes MainWindow on Esc.
+        RespectCloseHotkey = false;
+        base.PreOpenCheck();
+    }
+
+    public override void PostDraw()
+    {
+        // Set RespectCloseHotkey true after WindowHost's close check and before WindowSystem.Draw() evaluates
+        // ShouldInhibitAtkCloseEvents so pressing/spamming Esc inside a focused APF window does not open FFXIV's System Menu.
+        RespectCloseHotkey = true;
+        base.PostDraw();
+    }
+
     public override void OnOpen()
     {
         base.OnOpen();
+        wasEscapeDown = keyState[VirtualKey.ESCAPE];
         autoRescanIntervalMinutes = 0;
         autoRescanAnchorUtc = DateTimeOffset.UtcNow;
         webDirectoryService.EnsureFresh();
@@ -187,6 +213,7 @@ public sealed class MainWindow : Window, IDisposable
         autoRescanIntervalMinutes = 0;
         autoRescanAnchorUtc = DateTimeOffset.MinValue;
         activeLightboxUrl = null;
+        selectedVenueKey = null;
         showSettingsOverlay = false;
         base.OnClose();
     }
@@ -196,7 +223,73 @@ public sealed class MainWindow : Window, IDisposable
         EnsureUpToDate();
         EnsureTitleFont();
 
-        var overlayOpen = showSettingsOverlay || !string.IsNullOrEmpty(activeLightboxUrl);
+        // Single-step Esc peel-back via Dalamud's native IKeyState (ImGuiKey.Escape is suppressed when !WantTextInput):
+        // Confirm Link -> Zoomed Banner Image -> Venue Details / Settings -> stops at MainWindow (never closes MainWindow)
+        var escapeDown = keyState[VirtualKey.ESCAPE];
+        var escapePressed = escapeDown && !wasEscapeDown;
+        wasEscapeDown = escapeDown;
+
+        var hasAnyOverlay = pendingConfirmUrl is not null ||
+                            !string.IsNullOrEmpty(activeLightboxUrl) ||
+                            selectedVenueKey is not null ||
+                            showSettingsOverlay;
+        if (escapePressed && !ImGui.GetIO().WantTextInput)
+        {
+            var isFocused = ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows);
+            var isHoveredFallback = !isFocused &&
+                                    hasAnyOverlay &&
+                                    ImGui.IsWindowHovered(ImGuiHoveredFlags.RootAndChildWindows) &&
+                                    !WindowSystem.HasAnyWindowSystemFocus;
+            if (isFocused || isHoveredFallback)
+            {
+                var peeledOverlay = false;
+                if (pendingConfirmUrl is not null)
+                {
+                    pendingConfirmUrl = null;
+                    pendingConfirmHost = null;
+                    openConfirmUrlPopup = false;
+                    closeConfirmPopupOnEsc = true;
+                    peeledOverlay = true;
+                }
+                else if (!ImGui.IsPopupOpen("", ImGuiPopupFlags.AnyPopupId))
+                {
+                    if (!string.IsNullOrEmpty(activeLightboxUrl))
+                    {
+                        activeLightboxUrl = null;
+                        peeledOverlay = true;
+                    }
+                    else if (selectedVenueKey is not null)
+                    {
+                        selectedVenueKey = null;
+                        peeledOverlay = true;
+                    }
+                    else if (showSettingsOverlay)
+                    {
+                        showSettingsOverlay = false;
+                        peeledOverlay = true;
+                    }
+                }
+
+                if (peeledOverlay && isHoveredFallback)
+                {
+                    keyState[VirtualKey.ESCAPE] = false;
+                    BringToFront();
+                }
+            }
+        }
+
+        var selectedVenue = selectedVenueKey is null
+            ? null
+            : allVenues.FirstOrDefault(v =>
+                string.Equals(v.ConsolidationKey, selectedVenueKey, StringComparison.OrdinalIgnoreCase));
+        if (selectedVenue is null && selectedVenueKey is not null)
+        {
+            selectedVenueKey = null;
+            activeLightboxUrl = null;
+        }
+
+        var lightboxOpen = !string.IsNullOrEmpty(activeLightboxUrl);
+        var overlayOpen = showSettingsOverlay || selectedVenue is not null || lightboxOpen;
         var winPos = ImGui.GetWindowPos();
         var contentMin = winPos + ImGui.GetWindowContentRegionMin();
         var contentMax = winPos + ImGui.GetWindowContentRegionMax();
@@ -212,7 +305,7 @@ public sealed class MainWindow : Window, IDisposable
         var splitterW = Math.Max(6f, 7f * uiScale);
         var rightPaneW = Math.Max(220f * uiScale, avail.X - sidebarW - splitterW);
 
-        // Left Sidebar (full height, never covered by Detail Pane)
+        // Left Sidebar (full height)
         DrawLeftSidebar(sidebarW, avail.Y);
 
         ImGui.SameLine(0, 0);
@@ -230,10 +323,20 @@ public sealed class MainWindow : Window, IDisposable
         DrawRightWorkspace(rightPaneW, avail.Y, overlayOpen);
         ImGui.EndDisabled();
 
-        if (!string.IsNullOrEmpty(activeLightboxUrl))
-            DrawInWindowBannerLightbox(contentMin, contentMax);
-        else if (showSettingsOverlay)
+        if (showSettingsOverlay)
+        {
             DrawInWindowSettingsOverlay(contentMin, contentMax);
+        }
+        else if (selectedVenue is not null)
+        {
+            DrawInWindowVenueDetailOverlay(selectedVenue, contentMin, contentMax, hasTopLightbox: lightboxOpen);
+            if (lightboxOpen)
+                DrawInWindowBannerLightbox(contentMin, contentMax);
+        }
+        else if (lightboxOpen)
+        {
+            activeLightboxUrl = null;
+        }
 
         DrawConfirmUrlModal();
     }
@@ -588,7 +691,6 @@ public sealed class MainWindow : Window, IDisposable
                                       filterOptions.OnlyOutdoorLocations ||
                                       filterOptions.OnlyWithAddress ||
                                       filterOptions.OnlyOtherCategory != config.OnlyOtherCategoryByDefault ||
-                                      filterOptions.OnlyReachableRegions != config.OnlyReachableRegionsByDefault ||
                                       filterOptions.HideNonVenues != config.HideNonVenuesByDefault;
 
                 var resetBg = hasActiveFilter
@@ -610,7 +712,6 @@ public sealed class MainWindow : Window, IDisposable
                     filterOptions.OnlyOutdoorLocations = false;
                     filterOptions.OnlyWithAddress = false;
                     filterOptions.OnlyOtherCategory = config.OnlyOtherCategoryByDefault;
-                    filterOptions.OnlyReachableRegions = config.OnlyReachableRegionsByDefault;
                     filterOptions.HideNonVenues = config.HideNonVenuesByDefault;
                     RebuildFilterMetadataCaches();
                     filterVersion++;
@@ -635,12 +736,6 @@ public sealed class MainWindow : Window, IDisposable
                 if (DrawLedToggleButton("Other Tab Only", filterOptions.OnlyOtherCategory))
                 {
                     filterOptions.OnlyOtherCategory = !filterOptions.OnlyOtherCategory;
-                    filterVersion++;
-                }
-
-                if (DrawLedToggleButton("Reachable Only", filterOptions.OnlyReachableRegions))
-                {
-                    filterOptions.OnlyReachableRegions = !filterOptions.OnlyReachableRegions;
                     filterVersion++;
                 }
 
@@ -737,12 +832,27 @@ public sealed class MainWindow : Window, IDisposable
                 ImGui.Separator();
                 ImGui.Spacing();
 
-                // 4. Tags Header + ANY/ALL Toggle
+                // 4. Tags Header + Circle-i Legend + ANY/ALL Toggle
                 ImGui.AlignTextToFramePadding();
                 ImGui.TextColored(new Vector4(0.68f, 0.74f, 0.84f, 1f), "TAGS");
+                ImGui.SameLine(0, 5f * uiScale);
+                using (uiBuilder.IconFontFixedWidthHandle.Push())
+                {
+                    ImGui.TextColored(new Vector4(0.54f, 0.68f, 0.86f, 0.92f), FontAwesomeIcon.InfoCircle.ToIconString());
+                }
+                if (ImGui.IsItemHovered())
+                {
+                    ImGui.SetTooltip(
+                        "Tag Controls (same color = same group):\n" +
+                        "• Left-Click: Select tag\n" +
+                        "• Right-Click: Exclude / hide tag\n" +
+                        "• Shift + Left-Click: Select entire group (sets Match: ANY)\n" +
+                        "• Shift + Right-Click: Exclude / hide entire group");
+                }
+
                 var modeLabel = filterOptions.RequireAllSelectedTags ? "Match: ALL" : "Match: ANY";
                 var modeW = ImGui.CalcTextSize(modeLabel).X + (16f * uiScale);
-                ImGui.SameLine(Math.Max(52f * uiScale, ImGui.GetContentRegionAvail().X + ImGui.GetCursorPosX() - modeW));
+                ImGui.SameLine(Math.Max(74f * uiScale, ImGui.GetContentRegionAvail().X + ImGui.GetCursorPosX() - modeW));
                 ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.20f, 0.25f, 0.34f, 0.92f));
                 if (ImGui.SmallButton(modeLabel))
                 {
@@ -835,11 +945,6 @@ public sealed class MainWindow : Window, IDisposable
             ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
         try
         {
-            var selected = selectedVenueKey is null
-                ? null
-                : visibleVenues.FirstOrDefault(v =>
-                    string.Equals(v.ConsolidationKey, selectedVenueKey, StringComparison.OrdinalIgnoreCase));
-
             var uiScale = ImGuiHelpers.GlobalScale;
             var hasEnded = recentlyEndedVenues.Count > 0;
             var availY = ImGui.GetContentRegionAvail().Y;
@@ -848,44 +953,20 @@ public sealed class MainWindow : Window, IDisposable
             var splitterH = Math.Max(6f, 6f * uiScale);
             var smallBtnH = ImGui.GetTextLineHeight() + (2f * uiScale);
 
-            var detailSplitterOverhead = selected is not null
-                ? (itemSpacingY * 2f) + splitterH
-                : 0f;
             var endedHeaderOverhead = !hasEnded
                 ? 0f
                 : (showRecentlyEnded
                     ? (itemSpacingY * 3f) + splitterH + smallBtnH + (2f * uiScale)
                     : itemSpacingY + smallBtnH + (2f * uiScale));
 
-            var desiredDetailHeight = selected is not null ? config.DetailPaneHeight * uiScale : 0f;
             var desiredEndedHeight = hasEnded && showRecentlyEnded ? config.RecentlyEndedPaneHeight * uiScale : 0f;
-
-            var maxBottomPanes = Math.Max(0f, availY - minListHeight - detailSplitterOverhead - endedHeaderOverhead);
-            var desiredTotalBottom = desiredDetailHeight + desiredEndedHeight;
-            var clampRatio = desiredTotalBottom > maxBottomPanes && desiredTotalBottom > 1f
-                ? maxBottomPanes / desiredTotalBottom
-                : 1f;
-
-            var detailHeight = MathF.Floor(desiredDetailHeight * clampRatio);
-            var endedPaneHeight = MathF.Floor(desiredEndedHeight * clampRatio);
+            var maxBottom = Math.Max(0f, availY - minListHeight - endedHeaderOverhead);
+            var endedPaneHeight = MathF.Floor(Math.Min(desiredEndedHeight, maxBottom));
             var listHeight = MathF.Floor(Math.Max(
                 minListHeight,
-                availY - detailHeight - endedPaneHeight - detailSplitterOverhead - endedHeaderOverhead));
+                availY - endedPaneHeight - endedHeaderOverhead));
 
             DrawTwoLineVenueList(listHeight, overlayOpen);
-
-            if (selected is not null)
-            {
-                DrawHorizontalSplitter(
-                    "##DetailPaneSplitter",
-                    config.DetailPaneHeight,
-                    defaultUnscaledHeight: 230f,
-                    minUnscaled: 120f,
-                    maxUnscaled: 620f,
-                    uiScale,
-                    next => config.DetailPaneHeight = next);
-                DrawVenueDetailPane(selected, Math.Max(90f * uiScale, detailHeight));
-            }
 
             if (hasEnded)
             {
@@ -933,22 +1014,6 @@ public sealed class MainWindow : Window, IDisposable
                 return;
             }
 
-            var selectedIdx = -1;
-            if (scrollToSelectedPending && selectedVenueKey is not null)
-            {
-                for (var k = 0; k < visibleVenues.Count; k++)
-                {
-                    if (string.Equals(visibleVenues[k].ConsolidationKey, selectedVenueKey, StringComparison.OrdinalIgnoreCase))
-                    {
-                        selectedIdx = k;
-                        break;
-                    }
-                }
-
-                if (selectedIdx < 0)
-                    scrollToSelectedPending = false;
-            }
-
             var now = DateTimeOffset.UtcNow;
             var cardHeight = MathF.Round(56f * uiScale);
             var cardGap = MathF.Round(4f * uiScale);
@@ -959,23 +1024,12 @@ public sealed class MainWindow : Window, IDisposable
             clipper.Begin(visibleVenues.Count, rowStep);
             try
             {
-                var listTopY = ImGui.GetWindowPos().Y;
-                var listBottomY = listTopY + ImGui.GetWindowHeight();
-
                 while (clipper.Step())
                 {
                     for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
                     {
-                        DrawTwoLineVenueCard(visibleVenues[i], i, cardHeight, now, uiScale, selectedIdx, listTopY, listBottomY, overlayOpen);
+                        DrawTwoLineVenueCard(visibleVenues[i], i, cardHeight, now, uiScale, overlayOpen);
                     }
-                }
-
-                if (scrollToSelectedPending && selectedIdx >= 0)
-                {
-                    var visibleH = Math.Max(rowStep, ImGui.GetWindowHeight());
-                    var targetScrollY = Math.Max(0f, ((selectedIdx + 1) * rowStep) - (visibleH * 0.72f));
-                    ImGui.SetScrollY(targetScrollY);
-                    scrollToSelectedPending = false;
                 }
             }
             finally
@@ -998,9 +1052,6 @@ public sealed class MainWindow : Window, IDisposable
         float cardHeight,
         DateTimeOffset nowUtc,
         float uiScale,
-        int selectedIdx,
-        float listTopY,
-        float listBottomY,
         bool overlayOpen)
     {
         ImGui.PushID(rowIndex);
@@ -1012,12 +1063,6 @@ public sealed class MainWindow : Window, IDisposable
 
         // Reserve full card rect and advance cursor cleanly so clipper row stride stays exact
         ImGui.Dummy(new Vector2(cardWidth, cardHeight));
-        if (scrollToSelectedPending && rowIndex == selectedIdx)
-        {
-            if (cardMax.Y > listBottomY || cardMin.Y < listTopY)
-                ImGui.SetScrollHereY(0.75f);
-            scrollToSelectedPending = false;
-        }
 
         var mousePos = ImGui.GetMousePos();
         var cardHovered = !overlayOpen &&
@@ -1275,11 +1320,12 @@ public sealed class MainWindow : Window, IDisposable
         // Restore cursor after manual card placement
         ImGui.SetCursorScreenPos(savedCursor);
 
-        // Clicking anywhere on the card EXCEPT a tag bubble or action button opens/toggles the bottom Detail Pane
+        // Clicking anywhere on the card EXCEPT a tag bubble or action button opens the Venue Details overlay
         if (cardHovered && !buttonOrTagHovered && !buttonOrTagClicked && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
         {
-            selectedVenueKey = isSelected ? null : venue.ConsolidationKey;
-            scrollToSelectedPending = !isSelected;
+            selectedVenueKey = venue.ConsolidationKey;
+            detailOpenedFrame = ImGui.GetFrameCount();
+            BringToFront();
         }
         else if (cardHovered && !buttonOrTagHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
         {
@@ -1406,20 +1452,87 @@ public sealed class MainWindow : Window, IDisposable
         }
     }
 
-    private void DrawVenueDetailPane(ConsolidatedVenue venue, float height)
+    private void DrawInWindowVenueDetailOverlay(ConsolidatedVenue venue, Vector2 areaMin, Vector2 areaMax, bool hasTopLightbox)
     {
         var uiScale = ImGuiHelpers.GlobalScale;
-        ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.10f, 0.11f, 0.15f, 0.97f));
-        ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(0.28f, 0.34f, 0.46f, 0.78f));
-        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 8f);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(10f * uiScale, 8f * uiScale));
+        var areaSize = areaMax - areaMin;
+        if (areaSize.X < 100f || areaSize.Y < 100f)
+            return;
 
-        var visible = ImGui.BeginChild("VenueDetailPane", new Vector2(0, height), true);
+        var subW = Math.Min(860f * uiScale, areaSize.X - (40f * uiScale));
+        var subH = Math.Min(areaSize.Y * 0.86f, areaSize.Y - (32f * uiScale));
+        var subLocalPos = new Vector2(
+            MathF.Round((areaSize.X - subW) * 0.5f),
+            MathF.Round((areaSize.Y - subH) * 0.5f));
+
+        ImGui.SetCursorScreenPos(areaMin);
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.02f, 0.03f, 0.05f, 0.76f));
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 6f);
+
+        var backdropVisible = ImGui.BeginChild(
+            "##InWindowDetailBackdrop",
+            areaSize,
+            false,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
         try
         {
-            if (!visible)
-                return;
+            if (backdropVisible)
+            {
+                ImGui.BeginDisabled(hasTopLightbox);
 
+                // Full-area input catcher absorbs clicks/hover outside the detail card so UI behind never reacts
+                ImGui.SetCursorPos(Vector2.Zero);
+                var backdropClicked = ImGui.InvisibleButton("##DetailBackdropCatcher", areaSize);
+
+                var subMin = areaMin + subLocalPos;
+                var subMax = subMin + new Vector2(subW, subH);
+                ImGui.GetWindowDrawList().AddRectFilled(
+                    subMin - new Vector2(5f * uiScale, 5f * uiScale),
+                    subMax + new Vector2(5f * uiScale, 7f * uiScale),
+                    ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.52f)),
+                    12f);
+
+                ImGui.SetCursorPos(subLocalPos);
+                ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.105f, 0.12f, 0.16f, 0.99f));
+                ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(0.36f, 0.62f, 0.92f, 0.90f));
+                ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 10f);
+                ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(16f * uiScale, 12f * uiScale));
+
+                var visible = ImGui.BeginChild("##InWindowVenueDetailCard", new Vector2(subW, subH), true);
+                try
+                {
+                    if (visible)
+                        DrawVenueDetailContents(venue, uiScale);
+                }
+                finally
+                {
+                    ImGui.EndChild();
+                    ImGui.PopStyleVar(2);
+                    ImGui.PopStyleColor(2);
+                }
+
+                ImGui.EndDisabled();
+
+                if (!hasTopLightbox &&
+                    backdropClicked &&
+                    ImGui.GetFrameCount() > detailOpenedFrame &&
+                    !ImGui.IsPopupOpen("", ImGuiPopupFlags.AnyPopupId))
+                {
+                    selectedVenueKey = null;
+                }
+            }
+        }
+        finally
+        {
+            ImGui.EndChild();
+            ImGui.PopStyleVar(2);
+            ImGui.PopStyleColor();
+        }
+    }
+
+    private void DrawVenueDetailContents(ConsolidatedVenue venue, float uiScale)
+    {
             // Header Line: Venue Title + Location + Schedule + Raw Toggle + Hide + Top-Right 'X' Button
             var closeBtnW = 26f * uiScale;
             var headerStartPos = ImGui.GetCursorPos();
@@ -1512,14 +1625,14 @@ public sealed class MainWindow : Window, IDisposable
 
             ImGui.Separator();
 
-            // 1. Centered, Larger Venue Banner (click -> opens in-plugin Lightbox zoom, NOT browser!)
+            // 1. Centered, Larger Venue Banner (click -> opens full-window image overlay on top)
             if (!string.IsNullOrWhiteSpace(venue.WebBannerUrl))
             {
                 if (bannerCache.TryGetTexture(venue.WebBannerUrl, out var bannerTex, out var bannerLoading) && bannerTex is not null)
                 {
                     var availW = ImGui.GetContentRegionAvail().X;
-                    var maxW = Math.Min(540f * uiScale, Math.Max(180f * uiScale, availW - (20f * uiScale)));
-                    var maxH = 185f * uiScale;
+                    var maxW = Math.Min(620f * uiScale, Math.Max(180f * uiScale, availW - (20f * uiScale)));
+                    var maxH = 220f * uiScale;
                     var texW = Math.Max(1f, bannerTex.Width);
                     var texH = Math.Max(1f, bannerTex.Height);
                     var scale = Math.Min(maxW / texW, maxH / texH);
@@ -1545,8 +1658,8 @@ public sealed class MainWindow : Window, IDisposable
                     if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
                     {
                         activeLightboxUrl = venue.WebBannerUrl;
-                        activeLightboxTitle = venue.DisplayName;
                         lightboxOpenedFrame = ImGui.GetFrameCount();
+                        BringToFront();
                     }
                 }
                 else if (bannerLoading)
@@ -1713,13 +1826,6 @@ public sealed class MainWindow : Window, IDisposable
                     ImGui.EndTable();
                 }
             }
-        }
-        finally
-        {
-            ImGui.EndChild();
-            ImGui.PopStyleVar(2);
-            ImGui.PopStyleColor(2);
-        }
     }
 
     private void DrawInWindowSettingsOverlay(Vector2 areaMin, Vector2 areaMax)
@@ -1728,12 +1834,6 @@ public sealed class MainWindow : Window, IDisposable
         var areaSize = areaMax - areaMin;
         if (areaSize.X < 100f || areaSize.Y < 100f)
             return;
-
-        if (ImGui.IsKeyPressed(ImGuiKey.Escape))
-        {
-            showSettingsOverlay = false;
-            return;
-        }
 
         var subW = Math.Min(700f * uiScale, areaSize.X - (36f * uiScale));
         var subH = Math.Min(540f * uiScale, areaSize.Y - (28f * uiScale));
@@ -1832,12 +1932,6 @@ public sealed class MainWindow : Window, IDisposable
         if (string.IsNullOrEmpty(url))
             return;
 
-        if (ImGui.IsKeyPressed(ImGuiKey.Escape))
-        {
-            activeLightboxUrl = null;
-            return;
-        }
-
         var uiScale = ImGuiHelpers.GlobalScale;
         var areaSize = areaMax - areaMin;
         if (areaSize.X < 100f || areaSize.Y < 100f)
@@ -1847,19 +1941,17 @@ public sealed class MainWindow : Window, IDisposable
         var texW = Math.Max(1f, tex?.Width ?? 640);
         var texH = Math.Max(1f, tex?.Height ?? 360);
 
-        var maxImgW = Math.Max(200f, areaSize.X - (72f * uiScale));
-        var maxImgH = Math.Max(140f, areaSize.Y - (96f * uiScale));
+        var maxImgW = Math.Max(200f, areaSize.X - (36f * uiScale));
+        var maxImgH = Math.Max(140f, areaSize.Y - (36f * uiScale));
         var scale = Math.Min(maxImgW / texW, maxImgH / texH);
         var imgSize = new Vector2(MathF.Round(texW * scale), MathF.Round(texH * scale));
 
-        var cardW = Math.Max(imgSize.X + (28f * uiScale), 320f * uiScale);
-        var cardH = imgSize.Y + (56f * uiScale);
-        var cardLocalPos = new Vector2(
-            MathF.Round((areaSize.X - cardW) * 0.5f),
-            MathF.Round((areaSize.Y - cardH) * 0.5f));
+        var imgLocalPos = new Vector2(
+            MathF.Round((areaSize.X - imgSize.X) * 0.5f),
+            MathF.Round((areaSize.Y - imgSize.Y) * 0.5f));
 
         ImGui.SetCursorScreenPos(areaMin);
-        ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.02f, 0.03f, 0.05f, 0.84f));
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.01f, 0.015f, 0.025f, 0.80f));
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
         ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 6f);
 
@@ -1872,62 +1964,52 @@ public sealed class MainWindow : Window, IDisposable
         {
             if (backdropVisible)
             {
-                // Full-area input catcher absorbs clicks/hover outside the banner card so UI behind never reacts
+                // Clicking outside the image into the faded background exits the whole detail screen
                 ImGui.SetCursorPos(Vector2.Zero);
                 var backdropClicked = ImGui.InvisibleButton("##LightboxBackdropCatcher", areaSize);
 
-                var cardMin = areaMin + cardLocalPos;
-                var cardMax = cardMin + new Vector2(cardW, cardH);
+                var imgMin = areaMin + imgLocalPos;
+                var imgMax = imgMin + imgSize;
                 ImGui.GetWindowDrawList().AddRectFilled(
-                    cardMin - new Vector2(5f * uiScale, 5f * uiScale),
-                    cardMax + new Vector2(5f * uiScale, 7f * uiScale),
-                    ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.56f)),
-                    12f);
+                    imgMin - new Vector2(5f * uiScale, 5f * uiScale),
+                    imgMax + new Vector2(5f * uiScale, 7f * uiScale),
+                    ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.60f)),
+                    8f);
 
-                ImGui.SetCursorPos(cardLocalPos);
-                ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.09f, 0.10f, 0.14f, 0.99f));
-                ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(0.42f, 0.70f, 0.98f, 0.95f));
-                ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 10f);
-                ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(14f * uiScale, 10f * uiScale));
+                ImGui.SetCursorPos(imgLocalPos);
+                ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.05f, 0.06f, 0.08f, 0.99f));
+                ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(0.42f, 0.70f, 0.98f, 0.90f));
+                ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 6f);
+                ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
 
-                var visible = ImGui.BeginChild("##InWindowBannerLightbox", new Vector2(cardW, cardH), true, ImGuiWindowFlags.NoScrollbar);
+                var visible = ImGui.BeginChild(
+                    "##InWindowBannerLightbox",
+                    imgSize,
+                    true,
+                    ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
                 try
                 {
                     if (visible)
                     {
-                        var closeW = 28f * uiScale;
-                        var hdrY = ImGui.GetCursorPosY();
-                        ImGui.TextColored(new Vector4(1f, 0.93f, 0.65f, 1f), activeLightboxTitle ?? "Venue Banner");
+                        if (tex is not null)
+                            ImGui.Image(tex.Handle, imgSize);
+                        else
+                        {
+                            ImGui.SetCursorPos(new Vector2(14f * uiScale, 14f * uiScale));
+                            ImGui.TextDisabled("Loading image...");
+                        }
 
-                        var browserBtnText = "Open in Browser";
-                        var browserBtnW = ImGui.CalcTextSize(browserBtnText).X + (16f * uiScale);
-                        var rightEdge = ImGui.GetWindowContentRegionMax().X;
-                        ImGui.SameLine();
-                        ImGui.SetCursorPos(new Vector2(rightEdge - closeW - browserBtnW - (8f * uiScale), hdrY));
-                        if (ImGui.SmallButton(browserBtnText))
-                            OpenUrlSafe(url);
-
-                        ImGui.SameLine();
-                        ImGui.SetCursorPos(new Vector2(rightEdge - closeW, hdrY - (2f * uiScale)));
+                        // Floating top-right 'X' button closes just the image (returning to Venue Details)
+                        var closeSize = 28f * uiScale;
+                        var closePad = 8f * uiScale;
+                        ImGui.SetCursorPos(new Vector2(Math.Max(closePad, imgSize.X - closeSize - closePad), closePad));
                         ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 6f);
-                        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.28f, 0.20f, 0.22f, 0.92f));
-                        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.72f, 0.24f, 0.26f, 1f));
-                        if (DrawIconButton(FontAwesomeIcon.Times, "##CloseLightboxX", new Vector2(closeW, 22f * uiScale)))
+                        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.12f, 0.12f, 0.16f, 0.86f));
+                        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.76f, 0.22f, 0.24f, 0.98f));
+                        if (DrawIconButton(FontAwesomeIcon.Times, "##CloseLightboxX", new Vector2(closeSize, closeSize)))
                             activeLightboxUrl = null;
                         ImGui.PopStyleColor(2);
                         ImGui.PopStyleVar();
-
-                        ImGui.Spacing();
-                        if (tex is not null)
-                        {
-                            var availW = ImGui.GetContentRegionAvail().X;
-                            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0f, (availW - imgSize.X) * 0.5f));
-                            ImGui.Image(tex.Handle, imgSize);
-                        }
-                        else
-                        {
-                            ImGui.TextDisabled("Loading image...");
-                        }
                     }
                 }
                 finally
@@ -1938,7 +2020,10 @@ public sealed class MainWindow : Window, IDisposable
                 }
 
                 if (backdropClicked && ImGui.GetFrameCount() > lightboxOpenedFrame)
+                {
                     activeLightboxUrl = null;
+                    selectedVenueKey = null;
+                }
             }
         }
         finally
@@ -1969,14 +2054,14 @@ public sealed class MainWindow : Window, IDisposable
         }
 
         var fillCol = ImGui.GetColorU32(active
-            ? new Vector4(0.13f, 0.44f, 0.29f, 1.0f)
+            ? new Vector4(0.70f, 0.52f, 0.14f, 1.0f)
             : hovered
-                ? new Vector4(0.22f, 0.68f, 0.44f, 1.0f)
-                : new Vector4(0.16f, 0.54f, 0.35f, 0.96f));
+                ? new Vector4(0.96f, 0.78f, 0.30f, 1.0f)
+                : new Vector4(0.86f, 0.68f, 0.22f, 0.96f));
         var rimCol = ImGui.GetColorU32(hovered
-            ? new Vector4(1.0f, 0.94f, 0.74f, 1.0f)
-            : new Vector4(0.84f, 0.78f, 0.58f, 0.94f));
-        var sheenCol = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, hovered ? 0.16f : 0.10f));
+            ? new Vector4(0.94f, 0.24f, 0.26f, 1.0f)
+            : new Vector4(0.76f, 0.16f, 0.18f, 0.98f));
+        var sheenCol = ImGui.GetColorU32(new Vector4(1f, 0.97f, 0.82f, hovered ? 0.24f : 0.16f));
 
         // Fill hexagon using 6 radial triangles
         for (var k = 0; k < 6; k++)
@@ -1985,17 +2070,19 @@ public sealed class MainWindow : Window, IDisposable
         // Subtle upper-half highlight facet
         drawList.AddTriangleFilled(hex[5], hex[0], hex[1], sheenCol);
 
-        // Metallic champagne-gold outer rim
-        var borderThickness = MathF.Max(1.15f, 1.3f * uiScale);
+        // Crimson-red outer border matching FFXIV's Recruiting Party Members badge
+        var borderThickness = MathF.Max(1.25f, 1.4f * uiScale);
         for (var k = 0; k < 6; k++)
             drawList.AddLine(hex[k], hex[(k + 1) % 6], rimCol, borderThickness);
 
-        // Crisp white flagpole + right-pointing pennant flag inside the hexagon
-        var flagCol = ImGui.GetColorU32(new Vector4(0.97f, 0.99f, 0.98f, 1.0f));
+        // Crimson-red flagpole + right-pointing pennant flag inside the gold hexagon
+        var flagCol = ImGui.GetColorU32(hovered
+            ? new Vector4(0.94f, 0.20f, 0.22f, 1.0f)
+            : new Vector4(0.76f, 0.13f, 0.15f, 1.0f));
         var poleX = center.X - (r * 0.25f);
         var poleTopY = center.Y - (r * 0.48f);
         var poleBotY = center.Y + (r * 0.50f);
-        var poleThick = MathF.Max(1.3f, 1.45f * uiScale);
+        var poleThick = MathF.Max(1.35f, 1.5f * uiScale);
 
         drawList.AddLine(new Vector2(poleX, poleTopY), new Vector2(poleX, poleBotY), flagCol, poleThick);
         drawList.AddTriangleFilled(
@@ -2186,6 +2273,63 @@ public sealed class MainWindow : Window, IDisposable
 
     private void ToggleTagFilter(string tag, bool rightClick)
     {
+        var shiftHeld = ImGui.GetIO().KeyShift;
+        if (shiftHeld)
+        {
+            var group = GetTagGroup(tag);
+            var groupTags = cachedAllTagNames
+                .Where(t => GetTagGroup(t) == group)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (!groupTags.Contains(tag, StringComparer.OrdinalIgnoreCase))
+                groupTags.Add(tag);
+
+            if (!rightClick)
+            {
+                var allAlreadyRequired = groupTags.All(t => filterOptions.RequiredTags.Contains(t));
+                if (allAlreadyRequired)
+                {
+                    foreach (var gt in groupTags)
+                        filterOptions.RequiredTags.Remove(gt);
+                }
+                else
+                {
+                    foreach (var gt in groupTags)
+                    {
+                        filterOptions.ExcludedTags.Remove(gt);
+                        filterOptions.RequiredTags.Add(gt);
+                    }
+
+                    if (groupTags.Count > 1 && filterOptions.RequireAllSelectedTags)
+                    {
+                        filterOptions.RequireAllSelectedTags = false;
+                        config.RequireAllSelectedTags = false;
+                        saveConfig();
+                    }
+                }
+            }
+            else
+            {
+                var allAlreadyExcluded = groupTags.All(t => filterOptions.ExcludedTags.Contains(t));
+                if (allAlreadyExcluded)
+                {
+                    foreach (var gt in groupTags)
+                        filterOptions.ExcludedTags.Remove(gt);
+                }
+                else
+                {
+                    foreach (var gt in groupTags)
+                    {
+                        filterOptions.RequiredTags.Remove(gt);
+                        filterOptions.ExcludedTags.Add(gt);
+                    }
+                }
+            }
+
+            filterVersion++;
+            return;
+        }
+
         if (!rightClick)
         {
             if (!filterOptions.RequiredTags.Remove(tag))
@@ -2627,19 +2771,45 @@ public sealed class MainWindow : Window, IDisposable
     private static string EscapeImGuiLabel(string text) =>
         string.IsNullOrEmpty(text) ? string.Empty : text.Replace("##", "# #", StringComparison.Ordinal);
 
-    private static Vector4 GetTagColor(string tag) => tag.ToLowerInvariant() switch
+    private enum TagColorGroup
     {
-        "18+" or "21+" or "nsfw" or "erp" or "brothel" or "pillow" => new Vector4(0.96f, 0.48f, 0.58f, 1f),
-        "sfw" => new Vector4(0.52f, 0.93f, 0.66f, 1f),
-        "gamba" or "casino" or "giveaways" or "deathroll" or "blackjack" or "bingo" or "roulette" or "texas hold'em" => new Vector4(1.0f, 0.84f, 0.36f, 1f),
-        "dj" or "music" or "open stage" or "dancers" => new Vector4(0.62f, 0.78f, 1.0f, 1f),
-        "rp" or "rp heavy" or "ic rp" or "gpose" or "tarot" => new Vector4(0.84f, 0.66f, 1.0f, 1f),
-        "lgbtq+" => new Vector4(1.0f, 0.68f, 0.88f, 1f),
-        "psync" => new Vector4(0.36f, 0.92f, 1.0f, 1f),
-        "ll" => new Vector4(0.68f, 0.72f, 1.0f, 1f),
-        "snow" => new Vector4(0.76f, 0.94f, 1.0f, 1f),
-        "sync" or "syncshell" => new Vector4(0.45f, 0.90f, 0.88f, 1f),
-        "hiring" => new Vector4(0.96f, 0.70f, 0.44f, 1f),
+        General,
+        Age18Plus,
+        MatureSexual,
+        Gambling,
+        EventsGiveaways,
+        MusicStage,
+        RpCreative,
+        Syncshells,
+        SfwChill,
+        Hiring,
+    }
+
+    private static TagColorGroup GetTagGroup(string tag) => tag.ToLowerInvariant() switch
+    {
+        "18+" => TagColorGroup.Age18Plus,
+        "21+" or "nsfw" or "erp" or "brothel" or "courtesans" or "pillow" or "lgbtq+" => TagColorGroup.MatureSexual,
+        "gamba" or "casino" or "deathroll" or "blackjack" or "bingo" or "roulette" or "texas hold'em" or "slots" => TagColorGroup.Gambling,
+        "giveaways" or "festival" => TagColorGroup.EventsGiveaways,
+        "dj" or "music" or "open stage" or "dancers" => TagColorGroup.MusicStage,
+        "rp" or "rp heavy" or "ic rp" or "gpose" or "tarot" or "artists" => TagColorGroup.RpCreative,
+        "sync" or "syncshell" or "psync" or "ll" or "snow" => TagColorGroup.Syncshells,
+        "sfw" or "afk" or "24/7" => TagColorGroup.SfwChill,
+        "hiring" => TagColorGroup.Hiring,
+        _ => TagColorGroup.General,
+    };
+
+    private static Vector4 GetTagColor(string tag) => GetTagGroup(tag) switch
+    {
+        TagColorGroup.Age18Plus => new Vector4(0.98f, 0.56f, 0.46f, 1f),
+        TagColorGroup.MatureSexual => new Vector4(0.96f, 0.48f, 0.68f, 1f),
+        TagColorGroup.Gambling => new Vector4(1.0f, 0.84f, 0.36f, 1f),
+        TagColorGroup.EventsGiveaways => new Vector4(1.0f, 0.68f, 0.38f, 1f),
+        TagColorGroup.MusicStage => new Vector4(0.62f, 0.78f, 1.0f, 1f),
+        TagColorGroup.RpCreative => new Vector4(0.84f, 0.66f, 1.0f, 1f),
+        TagColorGroup.Syncshells => new Vector4(0.42f, 0.90f, 0.92f, 1f),
+        TagColorGroup.SfwChill => new Vector4(0.52f, 0.93f, 0.66f, 1f),
+        TagColorGroup.Hiring => new Vector4(0.86f, 0.72f, 0.56f, 1f),
         _ => new Vector4(0.76f, 0.84f, 0.90f, 1f),
     };
 
@@ -2681,7 +2851,18 @@ public sealed class MainWindow : Window, IDisposable
 
         var open = true;
         if (!ImGui.BeginPopupModal("Open External Link?##ConfirmWebLink", ref open, ImGuiWindowFlags.AlwaysAutoResize))
+        {
+            closeConfirmPopupOnEsc = false;
             return;
+        }
+
+        if (closeConfirmPopupOnEsc)
+        {
+            closeConfirmPopupOnEsc = false;
+            ImGui.CloseCurrentPopup();
+            ImGui.EndPopup();
+            return;
+        }
 
         ImGui.TextUnformatted($"Domain: {pendingConfirmHost ?? string.Empty}");
         ImGui.PushTextWrapPos(420f * ImGuiHelpers.GlobalScale);

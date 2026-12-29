@@ -39,7 +39,7 @@ public static class FlavorDescriptionExtractor
 
     private static readonly Regex FallbackAddressClusterRegex = new(
         @"(?:(?:\b(?:aether|aeth|primal|prim|pri|crystal|crys|cry|dynamis|dyna|dyn|chaos|light|materia)\b[^\p{L}\p{N}]{0,4})?" +
-        @"(?:\b[A-Za-z]{2,14}\b[^\p{L}\p{N}]{0,4})?" +
+        @"(?:\b[A-Za-z]{2,14}\b[^\p{L}\p{N}]{0,4}){0,2}" +
         @"\b(?:(?:w(?:ard)?\s*[:#\-]?\s*\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+ward)|(?:p(?:lot)?\s*[:#\-]?\s*\d{1,2}))" +
         @"(?:[^\p{L}\p{N}]{0,6}(?:sub(?:div(?:ision)?)?|wing\s*\d|s\d{1,2}|p(?:lot)?\s*[:#\-]?\s*\d{1,2}|w(?:ard)?\s*[:#\-]?\s*\d{1,2}|apt\.?\s*#?\s*\d{1,2}|apartment\s*#?\s*\d{1,2}|(?:fc\s*)?(?:room|rm|chambers?)\s*#?\s*\d{1,3}|r\d{1,2}))*)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
@@ -227,10 +227,28 @@ public static class FlavorDescriptionExtractor
 
         if (bioSpans is { Count: > 0 })
         {
+            var hasConcreteHousingAnchor = bioSpans.Any(sp =>
+                sp.Label is "DISTRICT" or "WARD" or "PLOT" or "APT" or "ROOM" or "SUB");
+
             foreach (var sp in bioSpans)
             {
                 if (!StripBioLabels.Contains(sp.Label))
                     continue;
+
+                // Never delete standalone WORLD spans when there is no housing anchor (e.g. "Behemoth FC", "signpost in kugane")
+                // or when the BIO WORLD span isn't actually a known FFXIV world/DC (e.g. DJ names like "VALKIA")
+                if (sp.Label == "WORLD")
+                {
+                    var tok = sp.Text.Trim();
+                    if (!hasConcreteHousingAnchor)
+                        continue;
+
+                    var isKnownWorldOrDc = DataCenterPrefixes.Contains(tok) ||
+                                           WorldCatalog.TryGetExact(tok, out _) ||
+                                           WorldCatalog.TryResolveToken(tok, out _, allowGluedSuffix: true);
+                    if (!isKnownWorldOrDc)
+                        continue;
+                }
 
                 MarkRange(remove, sp.Start, sp.End);
                 if (LocationBioLabels.Contains(sp.Label))
@@ -268,6 +286,12 @@ public static class FlavorDescriptionExtractor
                 var before = normalizedText[..idx].TrimEnd();
                 if (before.EndsWith("Rules:", StringComparison.OrdinalIgnoreCase))
                     MarkRange(remove, before.Length - 6, idx);
+                else if (before.EndsWith("Visit", StringComparison.OrdinalIgnoreCase) &&
+                         (before.Length == 5 || !char.IsLetterOrDigit(before[^6])))
+                    MarkRange(remove, before.Length - 5, idx);
+                else if (before.EndsWith("Check out", StringComparison.OrdinalIgnoreCase) &&
+                         (before.Length == 9 || !char.IsLetterOrDigit(before[^10])))
+                    MarkRange(remove, before.Length - 9, idx);
             }
         }
 
@@ -408,28 +432,35 @@ public static class FlavorDescriptionExtractor
 
         var openingMarquee = '\0';
 
-        // Allow skipping one short leading bracket prefix like "[RP] " or "[18+ RP/AFK] "
-        if (candidate.Length > 4 && candidate[0] is '[' or '(' or '{')
+        // Allow skipping 1..4 consecutive short leading bracket prefixes like "{Aether}[18+] " or "[21+][RP] "
+        for (var bPass = 0; bPass < 4 && prefixOffset + 3 < candidate.Length; bPass++)
         {
-            var closeCh = candidate[0] switch { '[' => ']', '(' => ')', _ => '}' };
-            var closeIdx = candidate.IndexOf(closeCh, 1);
-            if (closeIdx > 1 && closeIdx <= 32)
+            var ch = candidate[prefixOffset];
+            if (ch is '[' or '(' or '{')
             {
-                prefixOffset = closeIdx + 1;
-                while (prefixOffset < candidate.Length && IsOuterWrapperChar(candidate[prefixOffset]))
+                var closeCh = ch switch { '[' => ']', '(' => ')', _ => '}' };
+                var closeIdx = candidate.IndexOf(closeCh, prefixOffset + 1);
+                if (closeIdx > prefixOffset + 1 && (closeIdx - prefixOffset) <= 32)
                 {
-                    if (TryGetMarqueeCloseChar(candidate[prefixOffset], out var mc))
-                        openingMarquee = mc;
-                    prefixOffset++;
+                    prefixOffset = closeIdx + 1;
+                    while (prefixOffset < candidate.Length && IsOuterWrapperChar(candidate[prefixOffset]))
+                    {
+                        if (TryGetMarqueeCloseChar(candidate[prefixOffset], out var mc))
+                            openingMarquee = mc;
+                        prefixOffset++;
+                    }
+                    continue;
                 }
             }
-        }
-        else if (candidate.Length > 2 && TryGetMarqueeCloseChar(candidate[0], out var leadMc))
-        {
-            openingMarquee = leadMc;
-            prefixOffset = 1;
-            while (prefixOffset < candidate.Length && char.IsWhiteSpace(candidate[prefixOffset]))
+            else if (bPass == 0 && TryGetMarqueeCloseChar(ch, out var leadMc))
+            {
+                openingMarquee = leadMc;
                 prefixOffset++;
+                while (prefixOffset < candidate.Length && char.IsWhiteSpace(candidate[prefixOffset]))
+                    prefixOffset++;
+            }
+
+            break;
         }
 
         if (prefixOffset >= candidate.Length)
@@ -437,7 +468,27 @@ public static class FlavorDescriptionExtractor
 
         var afterPrefix = candidate[prefixOffset..];
         if (!afterPrefix.StartsWith(extractedName, StringComparison.OrdinalIgnoreCase))
+        {
+            // Also trim an orphan trailing word of extractedName right before a '|' delimiter (e.g. NAME="NYE BASH", DESC="BASH | Glam Contest...")
+            var lastSpace = extractedName.LastIndexOf(' ');
+            if (lastSpace > 0 && lastSpace + 3 <= extractedName.Length)
+            {
+                var tailWord = extractedName[(lastSpace + 1)..];
+                if (afterPrefix.StartsWith(tailWord, StringComparison.OrdinalIgnoreCase) &&
+                    afterPrefix.Length > tailWord.Length)
+                {
+                    var remAfterTail = afterPrefix[tailWord.Length..].TrimStart();
+                    if (remAfterTail.StartsWith('|') || remAfterTail.StartsWith('•') || remAfterTail.StartsWith('—'))
+                    {
+                        var trimmedTail = TrimOuterWrappers(remAfterTail[1..]);
+                        if (CountAlphaNum(trimmedTail) >= 8)
+                            return trimmedTail;
+                    }
+                }
+            }
+
             return cleaned;
+        }
 
         var afterNamePos = extractedName.Length;
         if (afterNamePos < afterPrefix.Length && char.IsLetterOrDigit(afterPrefix[afterNamePos]))
@@ -467,7 +518,7 @@ public static class FlavorDescriptionExtractor
         }
 
         rest = TrimOuterWrappers(rest);
-        return CountAlphaNum(rest) >= 18 ? rest : cleaned;
+        return CountAlphaNum(rest) >= 8 ? rest : cleaned;
     }
 
     private static void AddCleanedSegment(List<string> segments, string raw)

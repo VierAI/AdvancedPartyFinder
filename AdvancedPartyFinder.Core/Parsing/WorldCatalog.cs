@@ -136,7 +136,7 @@ public static class WorldCatalog
         "venue", "event", "stage", "free", "give", "prize", "prizes", "night", "house", "home",
         "come", "vibe", "degen", "strip", "court", "courts", "rp", "erp", "nsfw", "afk", "edt",
         "pdt", "here", "with", "from", "into", "more", "best", "good", "time", "games", "game",
-        "dj", "djs", "alpha",
+        "dj", "djs", "alpha", "raffle", "raffles",
     };
 
     static WorldCatalog()

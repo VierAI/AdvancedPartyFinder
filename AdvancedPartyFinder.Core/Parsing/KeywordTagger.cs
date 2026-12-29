@@ -56,7 +56,7 @@ public static class KeywordTagger
         // Gambling & Prizes
         Rule("Gamba", TagCategory.Gambling, "Gambling / casino games",
             @"\bgamba\b|\bgambl(?:e|ing)\b|\bcasino\b|\bdeath\s*roll(?:s|ing)?\b|\bdrts?\b|\bbingo\b|\b\d+\s*[mk]?\s*dr\b|\bdr\b|\bbj\b|\bblack\s*jack\b|\b50\s*/\s*50\b|\bhi(?:gh)?\s*/\s*lo(?:w)?\b|\broulette\b|\bslots?\b|\bpoker\b|\bdice\b|\bgil\s*games?\b|ダイス|チンチロ|カジノ"),
-        Rule("Giveaways", TagCategory.Gambling, "Giveaways, raffles, or prizes",
+        Rule("Giveaways", TagCategory.Activity, "Giveaways, raffles, or prizes",
             @"\bgive\s*aways?\b|\braffles?\b|\bprizes?|\bcontest\b|\bgil\s*drop\b|\bconcours\b|\btirage\b|\bgewinnspiel\b"),
 
         // Music & Performance
