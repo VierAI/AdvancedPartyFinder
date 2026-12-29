@@ -190,6 +190,47 @@ public static class WorldCatalog
         AddAliases("Phoenix", "phx");
         AddAliases("Rafflesia", "raflesia");
         AddAliases("Cuchulainn", "chucu", "chuculainn", "cuchulain", "chuchulainn");
+
+        // OCE short aliases
+        AddAliases("Bismarck", "bism");
+        AddAliases("Ravana", "rav");
+        AddAliases("Sephirot", "seph");
+        AddAliases("Sophia", "soph");
+        AddAliases("Zurvan", "zurv");
+
+        // JP Katakana world names (Elemental, Gaia, Mana, Meteor) for JP ads & JP-language clients
+        AddAliases("Aegis", "イージス");
+        AddAliases("Atomos", "アトモス");
+        AddAliases("Carbuncle", "カーバンクル");
+        AddAliases("Garuda", "ガルーダ");
+        AddAliases("Gungnir", "グングニル");
+        AddAliases("Kujata", "クジャタ");
+        AddAliases("Tonberry", "トンベリ");
+        AddAliases("Typhon", "テュポーン");
+        AddAliases("Alexander", "アレキサンダー");
+        AddAliases("Bahamut", "バハムート");
+        AddAliases("Durandal", "デュランダル");
+        AddAliases("Fenrir", "フェンリル");
+        AddAliases("Ifrit", "イフリート");
+        AddAliases("Ridill", "リディル");
+        AddAliases("Tiamat", "ティアマット");
+        AddAliases("Ultima", "アルテマ");
+        AddAliases("Anima", "アニマ");
+        AddAliases("Asura", "アスラ");
+        AddAliases("Chocobo", "チョコボ");
+        AddAliases("Hades", "ハデス");
+        AddAliases("Ixion", "イクシオン");
+        AddAliases("Masamune", "マサムネ");
+        AddAliases("Pandaemonium", "パンデモニウム");
+        AddAliases("Titan", "タイタン");
+        AddAliases("Belias", "ベリアス");
+        AddAliases("Mandragora", "マンドラゴラ");
+        AddAliases("Ramuh", "ラムウ");
+        AddAliases("Shinryu", "シンリュウ");
+        AddAliases("Unicorn", "ユニコーン");
+        AddAliases("Valefor", "ヴァルファーレ");
+        AddAliases("Yojimbo", "ヨウジンボウ");
+        AddAliases("Zeromus", "ゼロムス");
     }
 
     private static void AddAliases(string canonicalName, params string[] aliases)
@@ -256,7 +297,7 @@ public static class WorldCatalog
             return false;
 
         var clean = token.Trim();
-        if (clean.Length < 3)
+        if (clean.Length < 3 && !(clean.Length >= 2 && clean[0] > 0x7F))
             return false;
 
         // 1. Exact world name (always wins, even for short names like "Alpha" or "Goblin")

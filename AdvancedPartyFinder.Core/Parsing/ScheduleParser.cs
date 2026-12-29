@@ -13,7 +13,7 @@ public static class ScheduleParser
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
 
     private const string TzGroup =
-        @"(?<tz>EST|EDT|ET|PST|PDT|PT|CST|CDT|CT|MST|MDT|MT|UTC|GMT|ST|CEST|CET|BST|JST|AEDT|AEST)";
+        @"(?<tz>EASTERN|CENTRAL|MOUNTAIN|PACIFIC|EST|EDT|ET|PST|PDT|PT|CST|CDT|CT|MST|MDT|MT|UTC|GMT|ST|WET|WEST|CEST|CET|BST|MEZ|MESZ|HEC|HNEC|HAEC|JST|AWST|ACST|ACDT|AEDT|AEST|AET|NZST|NZDT|NZT)";
 
     private const string Sep = @"(?:\s*[-–—−~]+\s*|\s+(?:to|until|til)\s+)";
 
@@ -84,9 +84,9 @@ public static class ScheduleParser
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // Full or abbreviated day of week
+    // Full, plural, or abbreviated day of week
     private static readonly Regex DayOfWeekRegex = new(
-        @"(?<![a-z0-9])(?<dow>monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?![a-z0-9])",
+        @"(?<![a-z0-9])(?<dow>mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?![a-z0-9])",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -114,13 +114,13 @@ public static class ScheduleParser
 
     private static readonly Dictionary<string, DayOfWeek> DayOfWeekMap = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["sun"] = DayOfWeek.Sunday, ["sunday"] = DayOfWeek.Sunday,
-        ["mon"] = DayOfWeek.Monday, ["monday"] = DayOfWeek.Monday,
-        ["tue"] = DayOfWeek.Tuesday, ["tues"] = DayOfWeek.Tuesday, ["tuesday"] = DayOfWeek.Tuesday,
-        ["wed"] = DayOfWeek.Wednesday, ["wednesday"] = DayOfWeek.Wednesday,
-        ["thu"] = DayOfWeek.Thursday, ["thur"] = DayOfWeek.Thursday, ["thurs"] = DayOfWeek.Thursday, ["thursday"] = DayOfWeek.Thursday,
-        ["fri"] = DayOfWeek.Friday, ["friday"] = DayOfWeek.Friday,
-        ["sat"] = DayOfWeek.Saturday, ["saturday"] = DayOfWeek.Saturday,
+        ["sun"] = DayOfWeek.Sunday, ["sunday"] = DayOfWeek.Sunday, ["sundays"] = DayOfWeek.Sunday,
+        ["mon"] = DayOfWeek.Monday, ["monday"] = DayOfWeek.Monday, ["mondays"] = DayOfWeek.Monday,
+        ["tue"] = DayOfWeek.Tuesday, ["tues"] = DayOfWeek.Tuesday, ["tuesday"] = DayOfWeek.Tuesday, ["tuesdays"] = DayOfWeek.Tuesday,
+        ["wed"] = DayOfWeek.Wednesday, ["wednesday"] = DayOfWeek.Wednesday, ["wednesdays"] = DayOfWeek.Wednesday,
+        ["thu"] = DayOfWeek.Thursday, ["thur"] = DayOfWeek.Thursday, ["thurs"] = DayOfWeek.Thursday, ["thursday"] = DayOfWeek.Thursday, ["thursdays"] = DayOfWeek.Thursday,
+        ["fri"] = DayOfWeek.Friday, ["friday"] = DayOfWeek.Friday, ["fridays"] = DayOfWeek.Friday,
+        ["sat"] = DayOfWeek.Saturday, ["saturday"] = DayOfWeek.Saturday, ["saturdays"] = DayOfWeek.Saturday,
     };
 
     private static readonly Dictionary<string, TimeSpan> FixedTzOffsets = new(StringComparer.OrdinalIgnoreCase)
@@ -136,22 +136,56 @@ public static class ScheduleParser
         ["ST"] = TimeSpan.Zero,
         ["UTC"] = TimeSpan.Zero,
         ["GMT"] = TimeSpan.Zero,
+        ["WET"] = TimeSpan.Zero,
+        ["WEST"] = TimeSpan.FromHours(1),
         ["BST"] = TimeSpan.FromHours(1),
         ["CET"] = TimeSpan.FromHours(1),
+        ["MEZ"] = TimeSpan.FromHours(1),
+        ["HEC"] = TimeSpan.FromHours(1),
+        ["HNEC"] = TimeSpan.FromHours(1),
         ["CEST"] = TimeSpan.FromHours(2),
+        ["MESZ"] = TimeSpan.FromHours(2),
+        ["HAEC"] = TimeSpan.FromHours(2),
+        ["AWST"] = TimeSpan.FromHours(8),
         ["JST"] = TimeSpan.FromHours(9),
+        ["ACST"] = TimeSpan.FromMinutes(9 * 60 + 30),
+        ["ACDT"] = TimeSpan.FromMinutes(10 * 60 + 30),
         ["AEST"] = TimeSpan.FromHours(10),
         ["AEDT"] = TimeSpan.FromHours(11),
+        ["NZST"] = TimeSpan.FromHours(12),
+        ["NZDT"] = TimeSpan.FromHours(13),
     };
 
     private static readonly Dictionary<string, (string Iana, string Windows, TimeSpan FallbackStd)> DynamicTzZones =
         new(StringComparer.OrdinalIgnoreCase)
         {
             ["ET"] = ("America/New_York", "Eastern Standard Time", TimeSpan.FromHours(-5)),
+            ["EASTERN"] = ("America/New_York", "Eastern Standard Time", TimeSpan.FromHours(-5)),
             ["CT"] = ("America/Chicago", "Central Standard Time", TimeSpan.FromHours(-6)),
+            ["CENTRAL"] = ("America/Chicago", "Central Standard Time", TimeSpan.FromHours(-6)),
             ["MT"] = ("America/Denver", "Mountain Standard Time", TimeSpan.FromHours(-7)),
+            ["MOUNTAIN"] = ("America/Denver", "Mountain Standard Time", TimeSpan.FromHours(-7)),
             ["PT"] = ("America/Los_Angeles", "Pacific Standard Time", TimeSpan.FromHours(-8)),
+            ["PACIFIC"] = ("America/Los_Angeles", "Pacific Standard Time", TimeSpan.FromHours(-8)),
+            ["AET"] = ("Australia/Sydney", "AUS Eastern Standard Time", TimeSpan.FromHours(10)),
+            ["NZT"] = ("Pacific/Auckland", "New Zealand Standard Time", TimeSpan.FromHours(12)),
         };
+
+    private static string NormalizeTzLabel(string tz) => tz.ToUpperInvariant() switch
+    {
+        "EASTERN" => "ET",
+        "CENTRAL" => "CT",
+        "MOUNTAIN" => "MT",
+        "PACIFIC" => "PT",
+        var upper => upper,
+    };
+
+    // French/German/Japanese hour ranges (e.g. "21h-00h ST", "21h30-01h00 CET", "20-23 Uhr MEZ", "21時~24時", "21時半〜24時")
+    private static readonly Regex LocalizedHourRangeRegex = new(
+        @"(?<![a-z0-9:/])(?<sh>\d{1,2})(?:h(?<sm>\d{2})?|(?<jhalf>時半)|時)\s*[-–—−~〜～]+\s*(?<eh>\d{1,2})(?:h(?<em>\d{2})?|(?<ejhalf>時半)|時)?(?:\s*Uhr)?(?:\s*" + TzGroup + @")?(?![a-z0-9])|" +
+        @"(?<![a-z0-9:/])(?<sh2>\d{1,2})\s*[-–—−~〜～]+\s*(?<eh2>\d{1,2})\s*Uhr(?:\s*" + TzGroup + @")?(?![a-z0-9])",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
 
     public static VenueSchedule? Parse(string normalizedText, DateTimeOffset? utcNow = null)
     {
@@ -202,7 +236,7 @@ public static class ScheduleParser
                             RawText = openUntilMatch.Value.Trim(),
                             IsExplicitOpenNow = true,
                             HasTimezone = true,
-                            SourceTimeZoneLabel = tzLabel.ToUpperInvariant(),
+                            SourceTimeZoneLabel = NormalizeTzLabel(tzLabel),
                             StartUtc = null,
                             EndUtc = endUtc,
                         };
@@ -243,7 +277,7 @@ public static class ScheduleParser
                         HasTimezone = true,
                         ParsedFromDate = dateInfo is { HasExplicitDate: true },
                         ParsedFromDayOfWeek = dateInfo is { DayOfWeek: not null },
-                        SourceTimeZoneLabel = range.TzLabel.ToUpperInvariant(),
+                        SourceTimeZoneLabel = NormalizeTzLabel(range.TzLabel),
                         StartUtc = startUtc,
                         EndUtc = endUtc,
                         RangeStartDate = rangeStartDate,
@@ -474,6 +508,55 @@ public static class ScheduleParser
 
             result = new TimeRangeParse(m.Value.Trim(), startHour, 0, endHour, 0, tzStr);
             return true;
+        }
+
+        // Pass 3: French/German/Japanese hour ranges ("21h-00h ST", "20-23 Uhr MEZ", "21時~24時", "21時半~24時")
+        foreach (Match m in LocalizedHourRangeRegex.Matches(text))
+        {
+            var shStr = m.Groups["sh"].Success ? m.Groups["sh"].Value : m.Groups["sh2"].Value;
+            var ehStr = m.Groups["eh"].Success ? m.Groups["eh"].Value : m.Groups["eh2"].Value;
+            if (!int.TryParse(shStr, out var shRaw) || !int.TryParse(ehStr, out var ehRaw))
+                continue;
+
+            if (shRaw is < 0 or > 24 || ehRaw is < 0 or > 24)
+                continue;
+
+            var sm = m.Groups["jhalf"].Success
+                ? 30
+                : (m.Groups["sm"].Success ? int.Parse(m.Groups["sm"].Value, CultureInfo.InvariantCulture) : 0);
+            var em = m.Groups["ejhalf"].Success
+                ? 30
+                : (m.Groups["em"].Success ? int.Parse(m.Groups["em"].Value, CultureInfo.InvariantCulture) : 0);
+
+            if (sm is < 0 or > 59 || em is < 0 or > 59)
+                continue;
+
+            var sHour = shRaw == 24 ? 0 : shRaw;
+            var eHour = ehRaw == 24 ? 0 : ehRaw;
+            var tzStr = m.Groups["tz"].Value.Trim();
+            if (string.IsNullOrEmpty(tzStr) && ContainsJapaneseScript(text))
+                tzStr = "JST";
+
+            result = new TimeRangeParse(
+                m.Value.Trim(),
+                sHour,
+                sm,
+                eHour,
+                em,
+                string.IsNullOrEmpty(tzStr) ? null : tzStr);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool ContainsJapaneseScript(string text)
+    {
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if ((c >= 0x3040 && c <= 0x30FF) || (c >= 0x4E00 && c <= 0x9FFF))
+                return true;
         }
 
         return false;

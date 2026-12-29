@@ -31,6 +31,7 @@ public sealed record ConsolidatedVenue
     public required string PrimaryRawDescription { get; init; }
     public required ulong PrimaryListingId { get; init; }
     public VenueAddress? Address { get; init; }
+    public bool AddressFromWebsite { get; init; }
     public required IReadOnlyList<string> Tags { get; init; }
     public required IReadOnlyList<string> Urls { get; init; }
     public string? ScheduleHint { get; init; }
@@ -41,6 +42,13 @@ public sealed record ConsolidatedVenue
     public ushort MaxSecondsRemaining { get; init; }
     public bool IsOtherCategory { get; init; }
     public bool IsLikelyVenue { get; init; } = true;
+    public bool IsHiringOnly { get; init; }
+    public bool IsWebOnly { get; init; }
+    public bool IsWebLiveConfirmed { get; init; }
+    public IReadOnlyList<string> WebSources { get; init; } = Array.Empty<string>();
+    public string? WebBannerUrl { get; init; }
+    public IReadOnlyList<VenueSyncShell> SyncShells { get; init; } = Array.Empty<VenueSyncShell>();
+    public DateTimeOffset? WebLastModifiedUtc { get; init; }
 
     public int ShouterCount => Shouters.Count;
     public required string PrimaryWorld { get; init; }

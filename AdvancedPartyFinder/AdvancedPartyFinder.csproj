@@ -14,7 +14,7 @@
 
     <AssemblyName>AdvancedPartyFinder</AssemblyName>
     <RootNamespace>AdvancedPartyFinder</RootNamespace>
-    <Version>0.7.1</Version>
+    <Version>0.9.2.1</Version>
     <Authors>VierAI</Authors>
     <Description>Advanced Party Finder venue browser with boxed-letter decoding, multi-shouter deduplication, keyword tagging, and one-click Lifestream travel.</Description>
     <RepositoryUrl>https://github.com/VierAI/AdvancedPartyFinder</RepositoryUrl>

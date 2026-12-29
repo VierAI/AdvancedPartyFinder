@@ -17,16 +17,16 @@ public static partial class LocationParser
 
     private static readonly Regex TokenSplitRegex = new(@"[^\p{L}\p{N}]+", RegexOptions.Compiled, RegexTimeout);
 
-    // Pattern 1: Explicit Ward + Plot (handles arbitrary separators like †, →, │, /, |, ., •, spaces, or compact W27P13)
+    // Pattern 1: Explicit Ward + Plot (EN + FR Secteur/Terrain + DE Bezirk/Grundstück, or compact W27P13)
     private static readonly Regex WardPlotRegex = new(
-        @"(?:(?:\b(?:w(?:ard)?)\s*[:#\-]?\s*(?<w>\d{1,2})\b|\b(?<w>\d{1,2})(?:st|nd|rd|th)\s+ward\b)(?:[^\p{L}\p{N}]{1,10}(?:(?<sub>sub(?:div(?:ision)?)?)[^\p{L}\p{N}]{1,6})?|(?=[pP]))(?:\b(?:p(?:lot)?)\s*[:#\-]?\s*(?<p>\d{1,2})\b|\b(?<p>\d{1,2})(?:st|nd|rd|th)\s+plot\b))|" +
+        @"(?:(?:\b(?:w(?:ard)?|sect(?:eur)?\.?|bez(?:irk)?\.?)\s*[:#\-]?\s*(?<w>\d{1,2})\b|\b(?<w>\d{1,2})(?:st|nd|rd|th|e|er|ème)\s+(?:ward|secteur|bezirk)\b)(?:[^\p{L}\p{N}]{1,10}(?:(?<sub>sub(?:div(?:ision)?)?|annexe|erweiterung)[^\p{L}\p{N}]{1,6})?|(?=[pP]))(?:\b(?:p(?:lot)?|terr(?:ain)?\.?|grundst(?:ü|ue)ck)\s*[:#\-]?\s*(?<p>\d{1,2})\b|\b(?<p>\d{1,2})(?:st|nd|rd|th)\s+plot\b))|" +
         @"(?:\b[wW](?<w>\d{1,2})[pP](?<p>\d{1,2})\b)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // Pattern 2: Reversed Plot then Ward (e.g. P13 W16, P13 Sub W16, Plot 13 Ward 16)
+    // Pattern 2: Reversed Plot then Ward (EN + FR + DE)
     private static readonly Regex PlotWardRegex = new(
-        @"\b(?:p(?:lot)?)\s*[:#\-]?\s*(?<p>\d{1,2})\b[^\p{L}\p{N}]{1,10}(?:(?<sub>sub(?:div(?:ision)?)?)[^\p{L}\p{N}]{1,6})?\b(?:w(?:ard)?)\s*[:#\-]?\s*(?<w>\d{1,2})\b",
+        @"\b(?:p(?:lot)?|terr(?:ain)?\.?|grundst(?:ü|ue)ck)\s*[:#\-]?\s*(?<p>\d{1,2})\b[^\p{L}\p{N}]{1,10}(?:(?<sub>sub(?:div(?:ision)?)?|annexe|erweiterung)[^\p{L}\p{N}]{1,6})?\b(?:w(?:ard)?|sect(?:eur)?\.?|bez(?:irk)?\.?)\s*[:#\-]?\s*(?<w>\d{1,2})\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -40,11 +40,11 @@ public static partial class LocationParser
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // Pattern 3b: Standard Ward + Apartment (e.g. W9 Apt 12, W9 Sub Apt 4, W9 A12, 5th ward apt 22)
+    // Pattern 3b: Standard Ward + Apartment (EN + FR Appartement + DE Wohnung)
     private static readonly Regex WardAptRegex = new(
-        @"(?:\b(?:w(?:ard)?)\s*[:#\-]?\s*(?<w>\d{1,2})\b|\b(?<w>\d{1,2})(?:st|nd|rd|th)\s+ward\b)[^\p{L}\p{N}]{1,10}" +
-        @"(?:(?<sub>sub(?:division)?|wing)[^\p{L}\p{N}]{1,10})?" +
-        @"\b(?:apt|apartment|ap|a)\s*[\.:#\-]?\s*(?<a>\d{1,2})(?![0-9])",
+        @"(?:\b(?:w(?:ard)?|sect(?:eur)?\.?|bez(?:irk)?\.?)\s*[:#\-]?\s*(?<w>\d{1,2})\b|\b(?<w>\d{1,2})(?:st|nd|rd|th)\s+ward\b)[^\p{L}\p{N}]{1,10}" +
+        @"(?:(?<sub>sub(?:division)?|wing|annexe|erweiterung)[^\p{L}\p{N}]{1,10})?" +
+        @"\b(?:apt|apartment|appart(?:ement)?|wohnung|whg|ap|a)\s*[\.:#\-]?\s*(?<a>\d{1,2})(?![0-9])",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -56,21 +56,32 @@ public static partial class LocationParser
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // Pattern 4: Optional FC Room / Private Chamber after plot (e.g. Rm 3, Room 4, FC Room 2)
+    // Pattern 4: Optional FC Room / Private Chamber after plot (EN + FR Chambre + DE Zimmer + JP 号室)
     private static readonly Regex RoomRegex = new(
-        @"\b(?:(?:fc\s*)?(?:room|rm|chamber|ch))\s*[\.:#\-]?\s*(?<r>\d{1,3})(?![0-9])",
+        @"\b(?:(?:fc\s*)?(?:room|rm|chamber|ch|chambre|zimmer))\s*[\.:#\-]?\s*(?<r>\d{1,3})(?![0-9])|(?:個室|FC個室)\s*(?<r>\d{1,3})\s*号室?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // Pattern 5: Subdivision hint nearby
+    // Pattern 5: Subdivision hint nearby (EN + FR Annexe + DE Erweiterung + JP 拡張街)
     private static readonly Regex SubdivisionRegex = new(
-        @"\b(?:sub|subdivision|subdiv)\b",
+        @"\b(?:sub|subdivision|subdiv|annexe|erweiterung)\b|拡張街?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    // Pattern 5b: Japanese housing ward+plot / ward+apartment (e.g. "ミスト12区30番地", "ゴブ第5区拡張街アパルトメント2号室", "ラベ8-45")
+    private static readonly Regex JpWardAddressRegex = new(
+        @"(?:第)?(?<w>30|[12][0-9]|[1-9])\s*区(?:\s*(?<sub>拡張街?))?(?:\s*[-/・]?\s*(?<p>60|[1-5][0-9]|[1-9])\s*番地?|\s*(?:アパルトメント|アパ|トップマスト|リリーヒルズ|ナナモ大風車|紅梅御殿|イングルサイド)(?:\s*(?<sub2>拡張街?))?\s*(?<a>90|[1-8][0-9]|[1-9])\s*号室?)?",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex JpDistrictCompactPairRegex = new(
+        @"(?<dist>ミスト(?:・?ヴィレッジ)?|ラベンダーベッド|ラベ|ゴブレットビュート|ゴブ|シロガネ|エンピレアム|エンピ)\s*(?<w>30|[12][0-9]|[1-9])\s*[-ー]\s*(?<p>60|[1-5][0-9]|[1-9])(?![0-9])",
+        RegexOptions.Compiled,
         RegexTimeout);
 
     // Pattern 6: Compact district + numeric pair (e.g. "Mist 9-5", "LB 6/33", "Lavebeds 9-5", "Lave beds 6/33", "Shiro 16 13")
     private static readonly Regex DistrictNumericPairRegex = new(
-        @"\b(?<dist>(?:the\s+)?(?:mists?|(?:lav(?:e(?:n(?:d(?:e(?:r)?)?)?)?)?|lavan(?:d(?:e(?:r)?)?)?)(?:\s*beds?)?|lbeds?|lbs?|gob(?:le(?:ts?)?|s)?|shir(?:o(?:g(?:a(?:n(?:e)?)?)?)?)?|emp(?:y(?:r(?:e(?:u(?:m)?|a(?:n)?)?|i(?:u(?:m)?)?)?)?)?))\b[^\p{L}\p{N}]{1,10}(?<w>\d{1,2})[^\p{L}\p{N}]{1,6}(?<p>\d{1,2})\b",
+        @"\b(?<dist>(?:the\s+)?(?:mists?|(?:lav(?:e(?:n(?:d(?:e(?:r)?)?)?)?)?|lavan(?:d(?:e(?:r)?)?)?)(?:\s*beds?)?|lbeds?|lbs?|gob(?:le(?:ts?)?|s)?|shi(?:r(?:o(?:g(?:a(?:n(?:e)?)?)?)?)?)?|emp(?:y(?:r(?:e(?:u(?:m)?|a(?:n)?)?|i(?:u(?:m)?)?)?)?)?))\b[^\p{L}\p{N}]{1,10}(?<w>\d{1,2})[^\p{L}\p{N}]{1,6}(?<p>\d{1,2})\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -80,9 +91,15 @@ public static partial class LocationParser
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
-    // Pattern 7: Ward-only fallback (e.g. "Gol/Gob/W16/Sub!") — accepted only when a known District is adjacent
+    // Pattern 7: Ward-only fallback (e.g. "Gol/Gob/W16/Sub!", "Sera, Mist, Ward 6 Beach") — accepted only when a known District is adjacent
     private static readonly Regex WardOnlyRegex = new(
         @"\b(?:w(?:ard)?)\s*[:#\-]?\s*(?<w>\d{1,2})\b|\b(?<w>\d{1,2})(?:st|nd|rd|th)\s+ward\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    // Pattern 7b: District + bare ward number + outdoor ward landmark (e.g. "Mist 6 Beach", "Shirogane 12 Hot Springs")
+    private static readonly Regex DistrictBareWardLandmarkRegex = new(
+        @"\b(?<dist>(?:the\s+)?(?:mists?|(?:lav(?:e(?:n(?:d(?:e(?:r)?)?)?)?)?|lavan(?:d(?:e(?:r)?)?)?)(?:\s*beds?)?|lbeds?|lbs?|gob(?:le(?:ts?)?|s)?|shi(?:r(?:o(?:g(?:a(?:n(?:e)?)?)?)?)?)?|emp(?:y(?:r(?:e(?:u(?:m)?|a(?:n)?)?|i(?:u(?:m)?)?)?)?)?))\b[^\p{L}\p{N}]{1,8}(?:w(?:ard)?\s*[:#\-]?\s*)?(?<w>30|[12][0-9]|[1-9])\b[^\p{L}\p{N}]{1,8}(?<lm>(?:north|south|east|west|hidden|private)\s+beach|beach|shore|shoreline|docks?|pier|boardwalk|brimming\s+heart|amphitheat(?:re|er)|plaza|courtyard|hot\s+springs?|onsen|pool|waterfall|gazebo|windmill|lighthouse)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -127,7 +144,7 @@ public static partial class LocationParser
         }
 
         if (anchor is null)
-            return null;
+            return TryParseOutdoorEventLocation(scrubbed, fallbackWorld, preferredRegion);
 
         // Search around the ward/plot anchor for District and World
         var windowStart = Math.Max(0, anchor.StartIndex - 55);
@@ -197,6 +214,14 @@ public static partial class LocationParser
                     SafeIsMatch(SubdivisionRegex, beforeText) ||
                     SafeIsMatch(SubdivisionRegex, afterText);
 
+        string? wardLandmark = null;
+        if (anchor.Plot is null && anchor.Apartment is null)
+        {
+            var anchorSlice = scrubbed.Substring(anchor.StartIndex, Math.Min(anchor.Length, scrubbed.Length - anchor.StartIndex));
+            wardLandmark = OutdoorLocationCatalog.TryFindWardLandmark($"{anchorSlice} {afterText}")
+                           ?? OutdoorLocationCatalog.TryFindWardLandmark(beforeText);
+        }
+
         return new VenueAddress
         {
             World = worldInfo?.Name ?? string.Empty,
@@ -209,7 +234,172 @@ public static partial class LocationParser
             Room = room,
             IsSubdivision = isSub,
             WorldWasInferred = worldWasInferred,
+            Landmark = wardLandmark,
         };
+    }
+
+    private static VenueAddress? TryParseOutdoorEventLocation(
+        string scrubbed,
+        string? fallbackWorld,
+        string? preferredRegion)
+    {
+        var spot = OutdoorLocationCatalog.TryFindOutdoorSpot(scrubbed);
+        if (spot is null)
+            return null;
+
+        var winStart = Math.Max(0, spot.Index - 50);
+        var winEnd = Math.Min(scrubbed.Length, spot.Index + spot.Length + 45);
+        var before = scrubbed[winStart..spot.Index];
+        var afterStart = Math.Min(scrubbed.Length, spot.Index + spot.Length);
+        var after = scrubbed[afterStart..winEnd];
+
+        var worldInfo = FindWorld(before, after, null, preferredRegion)
+                        ?? FindWorld(scrubbed, string.Empty, null, preferredRegion, strictWholeScan: true);
+        var worldWasInferred = false;
+
+        if (worldInfo is null && !string.IsNullOrWhiteSpace(fallbackWorld) &&
+            WorldCatalog.TryGetExact(fallbackWorld, out var fb))
+        {
+            // When inferring the world from the shouter, require an event/venue/schedule signal
+            if (!OutdoorLocationCatalog.HasEventOrVenueSignal(scrubbed) &&
+                ScheduleParser.Parse(scrubbed) is null)
+            {
+                return null;
+            }
+
+            worldInfo = fb;
+            worldWasInferred = true;
+        }
+
+        if (worldInfo is null)
+            return null;
+
+        return new VenueAddress
+        {
+            World = worldInfo.Name,
+            DataCenter = worldInfo.DataCenter,
+            Region = worldInfo.Region,
+            District = HousingDistrict.Unknown,
+            Ward = 0,
+            WorldWasInferred = worldWasInferred,
+            OutdoorLocationName = spot.DisplayName,
+            LifestreamAetheryte = spot.LifestreamAetheryte,
+        };
+    }
+
+    /// <summary>
+    /// Enumerates every ward/plot/apartment anchor in <paramref name="text"/> (all pattern families),
+    /// de-duplicated so overlapping anchors keep the highest-priority (lowest priority number) match.
+    /// Used by <see cref="HousingAddressSpanFinder"/> for multi-address chat parsing.
+    /// </summary>
+    internal static List<HousingAnchorInfo> FindAllAnchors(string text)
+    {
+        var found = new List<(int Priority, AnchorMatch Anchor)>();
+
+        void Add(int priority, Match m, int w, int? p, int? a, bool sub, HousingDistrict? inline = null, bool requiresDistrict = false, WorldInfo? inlineWorld = null)
+            => found.Add((priority, new AnchorMatch(m.Index, m.Length, w, p, a, sub, inline, requiresDistrict, inlineWorld)));
+
+        foreach (Match m in WardPlotRegex.Matches(text))
+            if (int.TryParse(m.Groups["w"].Value, out var w) && int.TryParse(m.Groups["p"].Value, out var p) && w is >= 1 and <= 30 && p is >= 1 and <= 60)
+                Add(1, m, w, p, null, m.Groups["sub"].Success);
+
+        foreach (Match m in PlotWardRegex.Matches(text))
+            if (int.TryParse(m.Groups["w"].Value, out var w) && int.TryParse(m.Groups["p"].Value, out var p) && w is >= 1 and <= 30 && p is >= 1 and <= 60)
+                Add(2, m, w, p, null, m.Groups["sub"].Success);
+
+        foreach (Match m in WardNamedBuildingAptRegex.Matches(text))
+            if (int.TryParse(m.Groups["w"].Value, out var w) && int.TryParse(m.Groups["a"].Value, out var a) && w is >= 1 and <= 30 && a is >= 1 and <= 90)
+                Add(3, m, w, null, a, m.Groups["sub"].Success || m.Groups["sub2"].Success, MapApartmentBuilding(m.Groups["bldg"].Value));
+
+        foreach (Match m in WardAptRegex.Matches(text))
+            if (int.TryParse(m.Groups["w"].Value, out var w) && int.TryParse(m.Groups["a"].Value, out var a) && w is >= 1 and <= 30 && a is >= 1 and <= 90)
+                Add(4, m, w, null, a, m.Groups["sub"].Success);
+
+        foreach (Match m in WardSubAptRegex.Matches(text))
+            if (int.TryParse(m.Groups["w"].Value, out var w) && int.TryParse(m.Groups["a"].Value, out var a) && w is >= 1 and <= 30 && a is >= 1 and <= 90)
+                Add(5, m, w, null, a, true);
+
+        foreach (Match m in DistrictNumericPairRegex.Matches(text))
+            if (int.TryParse(m.Groups["w"].Value, out var w) && int.TryParse(m.Groups["p"].Value, out var p) && w is >= 1 and <= 30 && p is >= 1 and <= 60)
+            {
+                var dist = MapDistrictPhrase(m.Groups["dist"].Value);
+                if (dist != HousingDistrict.Unknown)
+                    Add(6, m, w, p, null, false, dist);
+            }
+
+        foreach (Match m in DistrictBareWardPlotRegex.Matches(text))
+        {
+            if (!int.TryParse(m.Groups["w"].Value, out var w) || w is < 1 or > 30)
+                continue;
+            int? p = null;
+            int? a = null;
+            if (m.Groups["p"].Success && int.TryParse(m.Groups["p"].Value, out var pv) && pv is >= 1 and <= 60)
+                p = pv;
+            else if (m.Groups["an"].Success && int.TryParse(m.Groups["an"].Value, out var av) && av is >= 1 and <= 90)
+                a = av;
+            if (p is null && a is null)
+                continue;
+            var wd = m.Groups["wd"].Value;
+            WorldInfo? inlineWorld = null;
+            var dist = MapSimpleDistrictToken(wd.Trim().ToLowerInvariant());
+            if (dist == HousingDistrict.Unknown && TrySplitGluedWorldAndDistrict(wd, null, out inlineWorld, out var gluedDist))
+                dist = gluedDist;
+            if (dist != HousingDistrict.Unknown)
+                Add(7, m, w, p, a, false, dist, inlineWorld: inlineWorld);
+        }
+
+        foreach (Match m in JpWardAddressRegex.Matches(text))
+        {
+            if (!int.TryParse(m.Groups["w"].Value, out var w) || w is < 1 or > 30)
+                continue;
+            int? p = null;
+            int? a = null;
+            if (m.Groups["p"].Success && int.TryParse(m.Groups["p"].Value, out var pv) && pv is >= 1 and <= 60)
+                p = pv;
+            else if (m.Groups["a"].Success && int.TryParse(m.Groups["a"].Value, out var av) && av is >= 1 and <= 90)
+                a = av;
+            Add(8, m, w, p, a, m.Groups["sub"].Success || m.Groups["sub2"].Success, requiresDistrict: p is null && a is null);
+        }
+
+        foreach (Match m in JpDistrictCompactPairRegex.Matches(text))
+            if (int.TryParse(m.Groups["w"].Value, out var w) && int.TryParse(m.Groups["p"].Value, out var p) && w is >= 1 and <= 30 && p is >= 1 and <= 60)
+            {
+                var dist = MapJpDistrictSubstring(m.Groups["dist"].Value);
+                if (dist != HousingDistrict.Unknown)
+                    Add(9, m, w, p, null, false, dist);
+            }
+
+        foreach (Match m in WardOnlyRegex.Matches(text))
+            if (int.TryParse(m.Groups["w"].Value, out var w) && w is >= 1 and <= 30)
+                Add(10, m, w, null, null, false, requiresDistrict: true);
+
+        // Highest priority first, then earliest; drop anything overlapping an already-kept anchor.
+        var kept = new List<(int Priority, AnchorMatch Anchor)>();
+        foreach (var cand in found.OrderBy(f => f.Priority).ThenBy(f => f.Anchor.StartIndex))
+        {
+            var cs = cand.Anchor.StartIndex;
+            var ce = cs + cand.Anchor.Length;
+            if (kept.Any(k => cs < k.Anchor.StartIndex + k.Anchor.Length && k.Anchor.StartIndex < ce))
+                continue;
+            kept.Add(cand);
+        }
+
+        return kept
+            .OrderBy(k => k.Anchor.StartIndex)
+            .Select(k => new HousingAnchorInfo(k.Anchor.StartIndex, k.Anchor.Length, k.Anchor.InlineDistrict))
+            .ToList();
+    }
+
+    internal static string ScrubUrls(string normalizedText)
+    {
+        try
+        {
+            return UrlStripRegex.Replace(normalizedText, m => new string(' ', m.Length));
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return normalizedText;
+        }
     }
 
     private static AnchorMatch? FindBestAnchor(string text)
@@ -317,7 +507,48 @@ public static partial class LocationParser
                 return new AnchorMatch(m.Index, m.Length, w, p, a, false, dist, InlineWorld: inlineWorld);
         }
 
-        // 5. Ward-only fallback (requires adjacent District in local window)
+        // 4c. Japanese ward+plot / ward+apt / district-compact pair (e.g. "ミスト12区30番地", "ラベ8-45", "ゴブ第5区拡張街アパルトメント2号室")
+        foreach (Match m in JpWardAddressRegex.Matches(text))
+        {
+            if (!int.TryParse(m.Groups["w"].Value, out var w) || w is < 1 or > 30)
+                continue;
+
+            int? p = null;
+            int? a = null;
+            if (m.Groups["p"].Success && int.TryParse(m.Groups["p"].Value, out var pv) && pv is >= 1 and <= 60)
+                p = pv;
+            else if (m.Groups["a"].Success && int.TryParse(m.Groups["a"].Value, out var av) && av is >= 1 and <= 90)
+                a = av;
+
+            var isSub = m.Groups["sub"].Success || m.Groups["sub2"].Success;
+            return new AnchorMatch(m.Index, m.Length, w, p, a, isSub, RequiresAdjacentDistrict: p is null && a is null);
+        }
+
+        foreach (Match m in JpDistrictCompactPairRegex.Matches(text))
+        {
+            if (int.TryParse(m.Groups["w"].Value, out var w) &&
+                int.TryParse(m.Groups["p"].Value, out var p) &&
+                w is >= 1 and <= 30 &&
+                p is >= 1 and <= 60)
+            {
+                var dist = MapJpDistrictSubstring(m.Groups["dist"].Value);
+                if (dist != HousingDistrict.Unknown)
+                    return new AnchorMatch(m.Index, m.Length, w, p, null, false, dist);
+            }
+        }
+
+        // 5. District + bare ward + outdoor landmark (e.g. "Mist 6 Beach", "Shirogane 12 Hot Springs")
+        foreach (Match m in DistrictBareWardLandmarkRegex.Matches(text))
+        {
+            if (int.TryParse(m.Groups["w"].Value, out var w) && w is >= 1 and <= 30)
+            {
+                var dist = MapDistrictPhrase(m.Groups["dist"].Value);
+                if (dist != HousingDistrict.Unknown)
+                    return new AnchorMatch(m.Index, m.Length, w, null, null, false, dist);
+            }
+        }
+
+        // 5b. Ward-only fallback (requires adjacent District in local window)
         foreach (Match m in WardOnlyRegex.Matches(text))
         {
             if (int.TryParse(m.Groups["w"].Value, out var w) && w is >= 1 and <= 30)
@@ -371,6 +602,34 @@ public static partial class LocationParser
             }
         }
 
+        // Check Japanese district substrings directly (since JP text rarely puts spaces between district & ward)
+        var jpBefore = MapJpDistrictSubstring(beforeText);
+        if (jpBefore != HousingDistrict.Unknown)
+            return jpBefore;
+
+        var jpAfter = MapJpDistrictSubstring(afterText);
+        if (jpAfter != HousingDistrict.Unknown)
+            return jpAfter;
+
+        return HousingDistrict.Unknown;
+    }
+
+    private static HousingDistrict MapJpDistrictSubstring(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return HousingDistrict.Unknown;
+
+        if (text.Contains("ミスト", StringComparison.Ordinal) || text.Contains("トップマスト", StringComparison.Ordinal))
+            return HousingDistrict.Mist;
+        if (text.Contains("ラベンダー", StringComparison.Ordinal) || text.Contains("ラベ", StringComparison.Ordinal) || text.Contains("リリーヒルズ", StringComparison.Ordinal))
+            return HousingDistrict.LavenderBeds;
+        if (text.Contains("ゴブレット", StringComparison.Ordinal) || text.Contains("ゴブ", StringComparison.Ordinal) || text.Contains("ナナモ大風車", StringComparison.Ordinal))
+            return HousingDistrict.Goblet;
+        if (text.Contains("シロガネ", StringComparison.Ordinal) || text.Contains("紅梅御殿", StringComparison.Ordinal))
+            return HousingDistrict.Shirogane;
+        if (text.Contains("エンピレアム", StringComparison.Ordinal) || text.Contains("エンピ", StringComparison.Ordinal) || text.Contains("イングルサイド", StringComparison.Ordinal))
+            return HousingDistrict.Empyreum;
+
         return HousingDistrict.Unknown;
     }
 
@@ -383,7 +642,7 @@ public static partial class LocationParser
             return HousingDistrict.Mist;
         if (lower.Contains("gob", StringComparison.Ordinal))
             return HousingDistrict.Goblet;
-        if (lower.Contains("shir", StringComparison.Ordinal))
+        if (lower.Contains("shir", StringComparison.Ordinal) || lower == "shi")
             return HousingDistrict.Shirogane;
         if (lower.Contains("emp", StringComparison.Ordinal))
             return HousingDistrict.Empyreum;
@@ -411,7 +670,7 @@ public static partial class LocationParser
     }
 
     private static bool IsShiroganeSingleToken(string lower) =>
-        lower is "kugane" or "kobaigoten" ||
+        lower is "kugane" or "kobaigoten" or "shi" ||
         (lower.Length >= 4 && "shirogane".StartsWith(lower, StringComparison.Ordinal));
 
     private static bool IsEmpyreumSingleToken(string lower) =>
@@ -423,16 +682,16 @@ public static partial class LocationParser
 
     private static HousingDistrict MapSimpleDistrictToken(string lower)
     {
-        if (lower is "mist" or "mists" or "themist" or "topmast")
+        if (lower is "mist" or "mists" or "themist" or "topmast" or "brumee" or "brumée" or "nebeldorf")
             return HousingDistrict.Mist;
-        if (IsLavenderSingleToken(lower))
+        if (IsLavenderSingleToken(lower) || lower is "lavandiere" or "lavandière" or "lavendelbeete")
             return HousingDistrict.LavenderBeds;
         // Keep "gobl" reserved for Goblin world prefix while matching gob/gobs/goble/goblet/goblets
-        if (lower is "gob" or "gobs" or "goble" or "goblet" or "goblets" or "thegoblet" or "sultana" or "sultanas" or "sultanasbreath")
+        if (lower is "gob" or "gobs" or "goble" or "goblet" or "goblets" or "thegoblet" or "sultana" or "sultanas" or "sultanasbreath" or "coupe" or "kelchkuppe")
             return HousingDistrict.Goblet;
         if (IsShiroganeSingleToken(lower))
             return HousingDistrict.Shirogane;
-        if (IsEmpyreumSingleToken(lower))
+        if (IsEmpyreumSingleToken(lower) || lower is "empyree" or "empyrée")
             return HousingDistrict.Empyreum;
         return HousingDistrict.Unknown;
     }
@@ -455,6 +714,8 @@ public static partial class LocationParser
                 return HousingDistrict.Goblet;
             if (t == "goten" && prev == "kobai")
                 return HousingDistrict.Shirogane;
+            if (t == "nebels" && prev == "des")
+                return HousingDistrict.Mist;
         }
 
         return MatchGluedDistrictSuffix(t);
@@ -650,3 +911,4 @@ public static partial class LocationParser
         }
     }
 }
+

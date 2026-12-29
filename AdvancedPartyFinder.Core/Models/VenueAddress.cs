@@ -11,7 +11,7 @@ public enum HousingDistrict
 }
 
 /// <summary>
-/// Parsed and normalized housing location ready for deduplication and Lifestream navigation.
+/// Parsed and normalized housing or outdoor event location ready for deduplication and Lifestream navigation.
 /// </summary>
 public sealed record VenueAddress
 {
@@ -25,11 +25,18 @@ public sealed record VenueAddress
     public int? Room { get; init; }
     public bool IsSubdivision { get; init; }
     public bool WorldWasInferred { get; init; }
+    public string? Landmark { get; init; }
+    public string? OutdoorLocationName { get; init; }
+    public string? LifestreamAetheryte { get; init; }
 
     public bool HasExactPlot => District != HousingDistrict.Unknown && Ward is >= 1 and <= 30 && Plot is >= 1 and <= 60;
     public bool HasApartment => District != HousingDistrict.Unknown && Ward is >= 1 and <= 30 && Apartment is >= 1 and <= 90;
     public bool HasWardOnly => District != HousingDistrict.Unknown && Ward is >= 1 and <= 30 && Plot is null && Apartment is null;
-    public bool IsNavigable => !string.IsNullOrWhiteSpace(World) && (HasExactPlot || HasApartment || HasWardOnly);
+    public bool IsOutdoor => District == HousingDistrict.Unknown &&
+                             !string.IsNullOrWhiteSpace(OutdoorLocationName) &&
+                             !string.IsNullOrWhiteSpace(LifestreamAetheryte);
+
+    public bool IsNavigable => !string.IsNullOrWhiteSpace(World) && (HasExactPlot || HasApartment || HasWardOnly || IsOutdoor);
 
     public string DistrictDisplayName => District switch
     {
@@ -64,6 +71,9 @@ public sealed record VenueAddress
     private string BuildCanonicalKey()
     {
         var world = World.Trim().ToLowerInvariant();
+        if (IsOutdoor)
+            return $"{world}|outdoor|{OutdoorLocationName!.Trim().ToLowerInvariant()}";
+
         var district = District.ToString().ToLowerInvariant();
         if (HasExactPlot)
         {
@@ -79,7 +89,8 @@ public sealed record VenueAddress
         }
 
         var wardSub = IsSubdivision ? "|sub" : string.Empty;
-        return $"{world}|{district}|w{Ward}{wardSub}";
+        var lm = !string.IsNullOrWhiteSpace(Landmark) ? $"|{Landmark.Trim().ToLowerInvariant()}" : string.Empty;
+        return $"{world}|{district}|w{Ward}{wardSub}{lm}";
     }
 
     public string DisplayString => cachedDisplayString ??= BuildDisplayString();
@@ -89,6 +100,12 @@ public sealed record VenueAddress
         var parts = new List<string>(5);
         if (!string.IsNullOrWhiteSpace(World))
             parts.Add(WorldWasInferred ? $"{World}*" : World);
+
+        if (IsOutdoor)
+        {
+            parts.Add(OutdoorLocationName!);
+            return string.Join(" · ", parts);
+        }
 
         if (District != HousingDistrict.Unknown)
             parts.Add(DistrictDisplayName);
@@ -104,9 +121,12 @@ public sealed record VenueAddress
         {
             wardPlot += IsSubdivision ? $" Sub Apt {Apartment}" : $" Apt {Apartment}";
         }
-        else if (IsSubdivision)
+        else
         {
-            wardPlot += " (Sub)";
+            if (IsSubdivision)
+                wardPlot += " (Sub)";
+            if (!string.IsNullOrWhiteSpace(Landmark))
+                wardPlot += $" ({Landmark})";
         }
 
         parts.Add(wardPlot);
@@ -115,6 +135,8 @@ public sealed record VenueAddress
 
     /// <summary>
     /// Argument string passed to Lifestream's ExecuteCommand IPC (without leading "/li ").
+    /// For outdoor locations, returns "<World> -> <Aetheryte>" for display/copy while LifestreamBridge
+    /// executes world-hop + aetheryte teleport automatically.
     /// </summary>
     public string ToLifestreamArguments() => cachedLifestreamArgs ??= BuildLifestreamArguments();
 
@@ -122,6 +144,9 @@ public sealed record VenueAddress
     {
         if (!IsNavigable)
             return string.Empty;
+
+        if (IsOutdoor)
+            return $"{World} -> {LifestreamAetheryte}";
 
         if (HasExactPlot)
             return $"{World} {DistrictLifestreamToken} w{Ward} p{Plot}";
@@ -143,6 +168,12 @@ public sealed record VenueAddress
 
     private string BuildLifestreamCommand()
     {
+        if (!IsNavigable)
+            return string.Empty;
+
+        if (IsOutdoor)
+            return $"/li {World} (then /li {LifestreamAetheryte})";
+
         var args = ToLifestreamArguments();
         return string.IsNullOrEmpty(args) ? string.Empty : $"/li {args}";
     }

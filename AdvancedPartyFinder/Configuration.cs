@@ -29,12 +29,16 @@ public sealed class Configuration : IPluginConfiguration
     public bool RequireAllSelectedTags { get; set; } = true;
     public bool Use24HourTime { get; set; } = false;
     public float RecentlyEndedPaneHeight { get; set; } = 140f;
-    public float DetailPaneHeight { get; set; } = 210f;
+    public float DetailPaneHeight { get; set; } = 230f;
+    public float SidebarWidth { get; set; } = 220f;
 
-    // Lifestream & Web settings
+    // Lifestream & Web settings (External web directories are enabled by default; fetches ffxivvenues.com, partake.gg, on-demand banners, and *.carrd.co/*.crd.co syncshells)
     public bool ConfirmBeforeLifestreamTravel { get; set; } = false;
     public bool ConfirmBeforeOpeningWebLinks { get; set; } = false;
     public string LifestreamCommandPrefix { get; set; } = "/li";
+    public bool EnableWebVenueDirectories { get; set; } = true;
+    public WebVenueDisplayMode WebVenueMode { get; set; } = WebVenueDisplayMode.EnrichOnly;
+
 
     // User-customizable keyword tags & blacklist (empty initializers prevent Newtonsoft.Json ObjectCreationHandling.Auto duplicates)
     public bool SeededDefaultExamples { get; set; } = false;
@@ -58,12 +62,18 @@ public sealed class Configuration : IPluginConfiguration
         if (string.IsNullOrWhiteSpace(LifestreamCommandPrefix))
             LifestreamCommandPrefix = "/li";
 
+        if (!Enum.IsDefined(typeof(WebVenueDisplayMode), WebVenueMode))
+            WebVenueMode = WebVenueDisplayMode.EnrichOnly;
+
         RecentlyEndedPaneHeight = float.IsFinite(RecentlyEndedPaneHeight) && RecentlyEndedPaneHeight > 0f
             ? Math.Clamp(RecentlyEndedPaneHeight, 72f, 520f)
             : 140f;
         DetailPaneHeight = float.IsFinite(DetailPaneHeight) && DetailPaneHeight > 0f
             ? Math.Clamp(DetailPaneHeight, 110f, 600f)
-            : 210f;
+            : 230f;
+        SidebarWidth = float.IsFinite(SidebarWidth) && SidebarWidth > 0f
+            ? Math.Clamp(SidebarWidth, 165f, 380f)
+            : 220f;
 
         CustomTags ??= [];
         BlacklistTerms ??= [];
@@ -142,6 +152,7 @@ public sealed class Configuration : IPluginConfiguration
             Version = 3;
             migrated = true;
         }
+
 
         return migrated;
     }

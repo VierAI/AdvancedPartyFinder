@@ -1,5 +1,9 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
+using Dalamud.Interface.GameFonts;
+using Dalamud.Interface.ManagedFontAtlas;
+using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Windowing;
 using Dalamud.Utility;
@@ -10,24 +14,34 @@ using AdvancedPartyFinder.Services;
 
 namespace AdvancedPartyFinder.Windows;
 
-public sealed class MainWindow : Window
+public sealed class MainWindow : Window, IDisposable
 {
+    private readonly IUiBuilder uiBuilder;
     private readonly PartyFinderScanner scanner;
     private readonly ApfEncoderService encoderService;
+    private readonly WebVenueDirectoryService webDirectoryService;
+    private readonly VenueBannerCache bannerCache;
+    private readonly VenueWebsiteSyncScraper websiteSyncScraper;
     private readonly LifestreamBridge lifestream;
+    private readonly SettingsWindow settingsWindow;
     private readonly Configuration config;
     private readonly Action saveConfig;
-    private readonly Action openSettings;
     private readonly Func<string> getHomeWorld;
 
     private readonly VenueFilterOptions filterOptions = new();
     private readonly ParsedListingCache parseCache = new();
+
+    private IFontHandle? titleFont;
+    private float titleFontAtlasPx = -1f;
 
     private long configVersion;
     private long filterVersion = 1;
     private long lastConsolidatedDataVersion = -1;
     private long lastConsolidatedConfigVersion = -1;
     private long lastConsolidatedEncoderRevision = -1;
+    private long lastConsolidatedWebRevision = -1;
+    private long lastConsolidatedWebsiteSyncRevision = -1;
+    private WebVenueDisplayMode lastConsolidatedWebMode = WebVenueDisplayMode.EnrichOnly;
     private string lastConsolidatedHomeRegion = string.Empty;
     private DateTimeOffset lastConsolidationUtc = DateTimeOffset.MinValue;
 
@@ -59,7 +73,14 @@ public sealed class MainWindow : Window
     private IReadOnlyList<string> cachedAllTagNames = Array.Empty<string>();
     private string? selectedVenueKey;
     private bool scrollToSelectedPending;
-    private bool showTagBar = true;
+
+    // In-window sub-window overlays (Settings & Banner Lightbox)
+    private bool showSettingsOverlay;
+    private int settingsOpenedFrame = -1;
+    private string? activeLightboxUrl;
+    private string? activeLightboxTitle;
+    private int lightboxOpenedFrame = -1;
+
     private string? pendingConfirmUrl;
     private string? pendingConfirmHost;
     private bool openConfirmUrlPopup;
@@ -67,21 +88,31 @@ public sealed class MainWindow : Window
     public int ConsolidatedVenueCount => allVenues.Count;
 
     public MainWindow(
+        IUiBuilder uiBuilder,
         PartyFinderScanner scanner,
         ApfEncoderService encoderService,
+        WebVenueDirectoryService webDirectoryService,
+        VenueBannerCache bannerCache,
+        VenueWebsiteSyncScraper websiteSyncScraper,
         LifestreamBridge lifestream,
+        SettingsWindow settingsWindow,
         Configuration config,
         Action saveConfig,
-        Action openSettings,
         Func<string> getHomeWorld)
-        : base("Advanced Party Finder — Venue Browser###AdvancedPartyFinderMain")
+        : base(
+            "Advanced Party Finder — Venue Browser###AdvancedPartyFinderMain",
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse)
     {
+        this.uiBuilder = uiBuilder;
         this.scanner = scanner;
         this.encoderService = encoderService;
+        this.webDirectoryService = webDirectoryService;
+        this.bannerCache = bannerCache;
+        this.websiteSyncScraper = websiteSyncScraper;
         this.lifestream = lifestream;
+        this.settingsWindow = settingsWindow;
         this.config = config;
         this.saveConfig = saveConfig;
-        this.openSettings = openSettings;
         this.getHomeWorld = getHomeWorld;
 
         filterOptions.OnlyOtherCategory = config.OnlyOtherCategoryByDefault;
@@ -91,13 +122,33 @@ public sealed class MainWindow : Window
         foreach (var hidden in config.PermanentlyHiddenVenueKeys)
             filterOptions.HiddenVenueKeys.Add(hidden);
 
-        Size = new Vector2(1200, 680);
+        Size = new Vector2(1220, 720);
         SizeCondition = ImGuiCond.FirstUseEver;
         SizeConstraints = new WindowSizeConstraints
         {
-            MinimumSize = new Vector2(720, 440),
+            MinimumSize = new Vector2(780, 480),
             MaximumSize = new Vector2(float.MaxValue, float.MaxValue),
         };
+    }
+
+    public void Dispose()
+    {
+        titleFont?.Dispose();
+        titleFont = null;
+    }
+
+    public void OpenSettingsOverlay()
+    {
+        if (!showSettingsOverlay)
+            settingsOpenedFrame = ImGui.GetFrameCount();
+        showSettingsOverlay = true;
+    }
+
+    public void ToggleSettingsOverlay()
+    {
+        showSettingsOverlay = !showSettingsOverlay;
+        if (showSettingsOverlay)
+            settingsOpenedFrame = ImGui.GetFrameCount();
     }
 
     public void NotifyConfigChanged()
@@ -117,6 +168,7 @@ public sealed class MainWindow : Window
         base.OnOpen();
         autoRescanIntervalMinutes = 0;
         autoRescanAnchorUtc = DateTimeOffset.UtcNow;
+        webDirectoryService.EnsureFresh();
 
         if (!config.AutoScanOnOpen || scanner.IsScanning)
             return;
@@ -134,86 +186,76 @@ public sealed class MainWindow : Window
     {
         autoRescanIntervalMinutes = 0;
         autoRescanAnchorUtc = DateTimeOffset.MinValue;
+        activeLightboxUrl = null;
+        showSettingsOverlay = false;
         base.OnClose();
     }
 
     public override void Draw()
     {
         EnsureUpToDate();
+        EnsureTitleFont();
 
+        var overlayOpen = showSettingsOverlay || !string.IsNullOrEmpty(activeLightboxUrl);
+        var winPos = ImGui.GetWindowPos();
+        var contentMin = winPos + ImGui.GetWindowContentRegionMin();
+        var contentMax = winPos + ImGui.GetWindowContentRegionMax();
+
+        ImGui.BeginDisabled(overlayOpen);
         DrawTopToolbar();
         DrawStatusStrip();
-        DrawFilterBar();
-
-        ImGui.Separator();
-
-        var selected = selectedVenueKey is null
-            ? null
-            : visibleVenues.FirstOrDefault(v =>
-                string.Equals(v.ConsolidationKey, selectedVenueKey, StringComparison.OrdinalIgnoreCase));
+        ImGui.Spacing();
 
         var uiScale = ImGuiHelpers.GlobalScale;
-        var hasEnded = recentlyEndedVenues.Count > 0;
-        var availY = ImGui.GetContentRegionAvail().Y;
-        var minTableHeight = 120f * uiScale;
+        var avail = ImGui.GetContentRegionAvail();
+        var sidebarW = Math.Clamp(config.SidebarWidth * uiScale, 165f * uiScale, Math.Max(175f * uiScale, avail.X * 0.42f));
+        var splitterW = Math.Max(6f, 7f * uiScale);
+        var rightPaneW = Math.Max(220f * uiScale, avail.X - sidebarW - splitterW);
 
-        var detailSplitterOverhead = selected is not null ? 10f * uiScale : 0f;
-        var endedHeaderOverhead = !hasEnded
-            ? 0f
-            : (showRecentlyEnded ? 38f * uiScale : 30f * uiScale);
+        // Left Sidebar (full height, never covered by Detail Pane)
+        DrawLeftSidebar(sidebarW, avail.Y);
 
-        var desiredDetailHeight = selected is not null ? config.DetailPaneHeight * uiScale : 0f;
-        var desiredEndedHeight = hasEnded && showRecentlyEnded ? config.RecentlyEndedPaneHeight * uiScale : 0f;
+        ImGui.SameLine(0, 0);
+        DrawVerticalSplitter(
+            "##SidebarSplitter",
+            config.SidebarWidth,
+            defaultUnscaledWidth: 220f,
+            minUnscaled: 165f,
+            maxUnscaled: 380f,
+            avail.Y,
+            uiScale,
+            next => config.SidebarWidth = next);
 
-        var maxBottomPanes = Math.Max(0f, availY - minTableHeight - detailSplitterOverhead - endedHeaderOverhead);
-        var desiredTotalBottom = desiredDetailHeight + desiredEndedHeight;
-        var clampRatio = desiredTotalBottom > maxBottomPanes && desiredTotalBottom > 1f
-            ? maxBottomPanes / desiredTotalBottom
-            : 1f;
+        ImGui.SameLine(0, 0);
+        DrawRightWorkspace(rightPaneW, avail.Y, overlayOpen);
+        ImGui.EndDisabled();
 
-        var detailHeight = desiredDetailHeight * clampRatio;
-        var endedPaneHeight = desiredEndedHeight * clampRatio;
-        var tableHeight = Math.Max(
-            minTableHeight,
-            availY - detailHeight - endedPaneHeight - detailSplitterOverhead - endedHeaderOverhead);
-
-        DrawVenueTable(tableHeight);
-
-        if (selected is not null)
-        {
-            DrawHorizontalSplitter(
-                "##DetailPaneSplitter",
-                config.DetailPaneHeight,
-                defaultUnscaledHeight: 210f,
-                minUnscaled: 110f,
-                maxUnscaled: 600f,
-                uiScale,
-                next => config.DetailPaneHeight = next);
-            DrawVenueDetailPane(selected, Math.Max(72f * uiScale, detailHeight));
-        }
-
-        if (hasEnded)
-        {
-            if (showRecentlyEnded)
-            {
-                DrawHorizontalSplitter(
-                    "##RecentlyEndedSplitter",
-                    config.RecentlyEndedPaneHeight,
-                    defaultUnscaledHeight: 140f,
-                    minUnscaled: 72f,
-                    maxUnscaled: 520f,
-                    uiScale,
-                    next => config.RecentlyEndedPaneHeight = next);
-            }
-            else
-            {
-                ImGui.Separator();
-            }
-
-            DrawRecentlyEndedSection(Math.Max(56f * uiScale, endedPaneHeight));
-        }
+        if (!string.IsNullOrEmpty(activeLightboxUrl))
+            DrawInWindowBannerLightbox(contentMin, contentMax);
+        else if (showSettingsOverlay)
+            DrawInWindowSettingsOverlay(contentMin, contentMax);
 
         DrawConfirmUrlModal();
+    }
+
+    private void EnsureTitleFont()
+    {
+        const float desiredBasePx = 18.5f;
+        var atlasPx = MathF.Round(Math.Clamp(desiredBasePx, 12f, 48f) * 2f) * 0.5f;
+        if (titleFont != null && MathF.Abs(atlasPx - titleFontAtlasPx) < 0.25f)
+            return;
+
+        try
+        {
+            titleFont?.Dispose();
+            titleFont = uiBuilder.FontAtlas.NewGameFontHandle(new GameFontStyle(GameFontFamily.Axis, atlasPx));
+            titleFontAtlasPx = atlasPx;
+        }
+        catch
+        {
+            titleFont = null;
+            titleFontAtlasPx = atlasPx;
+        }
     }
 
     private void EnsureUpToDate()
@@ -248,9 +290,15 @@ public sealed class MainWindow : Window
         var currentDataVer = scanner.DataVersion;
         var currentConfigVer = Interlocked.Read(ref configVersion);
         var currentEncoderRev = encoderService.CompletedRevision;
+        var currentWebRev = webDirectoryService.CompletedRevision;
+        var currentWebsiteSyncRev = websiteSyncScraper.CompletedRevision;
+        var currentWebMode = config.WebVenueMode;
         var needsConsolidate = currentDataVer != lastConsolidatedDataVersion ||
                                currentConfigVer != lastConsolidatedConfigVersion ||
                                currentEncoderRev != lastConsolidatedEncoderRevision ||
+                               currentWebRev != lastConsolidatedWebRevision ||
+                               currentWebsiteSyncRev != lastConsolidatedWebsiteSyncRevision ||
+                               currentWebMode != lastConsolidatedWebMode ||
                                !string.Equals(cachedHomeRegion, lastConsolidatedHomeRegion, StringComparison.Ordinal);
 
         if (needsConsolidate &&
@@ -259,6 +307,9 @@ public sealed class MainWindow : Window
             lastConsolidatedDataVersion = currentDataVer;
             lastConsolidatedConfigVersion = currentConfigVer;
             lastConsolidatedEncoderRevision = currentEncoderRev;
+            lastConsolidatedWebRevision = currentWebRev;
+            lastConsolidatedWebsiteSyncRevision = currentWebsiteSyncRev;
+            lastConsolidatedWebMode = currentWebMode;
             lastConsolidatedHomeRegion = cachedHomeRegion;
             lastConsolidationUtc = now;
 
@@ -273,13 +324,29 @@ public sealed class MainWindow : Window
             }
             cachedOtherRawCount = otherRaw;
 
-            allVenues = VenueConsolidator.ConsolidateCached(
+            var pfVenues = VenueConsolidator.ConsolidateCached(
                 snapshot,
                 parseCache,
                 config.CustomTags,
                 config.BlacklistTerms,
                 preferredRegion: cachedHomeRegion,
                 encoderProvider: encoderService);
+
+            var mergedVenues = config.EnableWebVenueDirectories
+                ? VenueConsolidator.MergeWithWebDirectory(pfVenues, webDirectoryService.GetSnapshot(), currentWebMode, now)
+                : pfVenues;
+
+            if (config.EnableWebVenueDirectories)
+            {
+                allVenues = VenueConsolidator.ApplyWebsiteSyncEnrichment(
+                    mergedVenues,
+                    urls => websiteSyncScraper.TryGetCachedMetadata(urls));
+                websiteSyncScraper.QueueVenues(allVenues, selectedVenueKey);
+            }
+            else
+            {
+                allVenues = mergedVenues;
+            }
 
             var otherVenues = 0;
             for (var i = 0; i < allVenues.Count; i++)
@@ -360,24 +427,12 @@ public sealed class MainWindow : Window
     {
         var uiScale = ImGuiHelpers.GlobalScale;
         var availW = ImGui.GetContentRegionAvail().X;
-        var lineX = 0f;
+        var gearBtnW = 32f * uiScale;
         var spacing = 8f * uiScale;
 
-        void PlaceToolbarItem(float estimatedWidth, bool isFirst = false)
-        {
-            if (!isFirst && lineX + spacing + estimatedWidth <= availW)
-            {
-                ImGui.SameLine(0, spacing);
-                lineX += spacing + estimatedWidth;
-            }
-            else
-            {
-                lineX = estimatedWidth;
-            }
-        }
+        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 6f);
 
-        var searchWidth = MathF.Min(280f * uiScale, MathF.Max(160f * uiScale, availW - (40f * uiScale)));
-        PlaceToolbarItem(searchWidth, isFirst: true);
+        var searchWidth = MathF.Min(340f * uiScale, MathF.Max(180f * uiScale, availW - (420f * uiScale)));
         var search = filterOptions.SearchQuery;
         ImGui.SetNextItemWidth(searchWidth);
         if (ImGui.InputTextWithHint("##SearchInput", "Search venue, DJ, world, tag, or -exclude...", ref search, 160))
@@ -388,46 +443,40 @@ public sealed class MainWindow : Window
 
         if (!string.IsNullOrEmpty(filterOptions.SearchQuery))
         {
-            var clearW = ImGui.CalcTextSize("X").X + (14f * uiScale);
             ImGui.SameLine(0, 4f * uiScale);
-            lineX += (4f * uiScale) + clearW;
-            if (ImGui.Button("X##ClearSearch"))
+            if (DrawIconButton(FontAwesomeIcon.Times, "##ClearSearch", new Vector2(26f * uiScale, 0)))
             {
                 filterOptions.SearchQuery = string.Empty;
                 filterVersion++;
             }
         }
 
+        ImGui.SameLine(0, spacing);
         if (scanner.IsScanning)
         {
-            PlaceToolbarItem(ImGui.CalcTextSize("Cancel Scan").X + (18f * uiScale));
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.70f, 0.30f, 0.18f, 1f));
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.72f, 0.30f, 0.18f, 0.96f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.82f, 0.36f, 0.22f, 1f));
             if (ImGui.Button("Cancel Scan"))
                 scanner.CancelScan("Scan cancelled by user.");
-            ImGui.PopStyleColor();
+            ImGui.PopStyleColor(2);
         }
         else
         {
             var cd = scanner.CooldownSecondsRemaining;
             var scanText = cd > 0.1 ? $"Scan PF ({cd:0}s)" : "Scan PF";
-            var scanLabel = $"{scanText}###ScanBtn";
-            PlaceToolbarItem(ImGui.CalcTextSize(scanText).X + (18f * uiScale));
             ImGui.BeginDisabled(cd > 0.1);
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.18f, 0.45f, 0.72f, 1f));
-            if (ImGui.Button(scanLabel))
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.17f, 0.46f, 0.75f, 0.96f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.22f, 0.54f, 0.86f, 1f));
+            if (ImGui.Button($"{scanText}###ScanBtn"))
                 scanner.TryStartSilentScan();
-            ImGui.PopStyleColor();
+            ImGui.PopStyleColor(2);
             ImGui.EndDisabled();
-
-            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                ImGui.SetTooltip("Silently fetches Party Finder listings across pages (respects safe cooldown).");
         }
 
+        ImGui.SameLine(0, spacing);
         var autoInterval = autoRescanIntervalMinutes;
         var autoLabel = autoInterval >= 5 ? $"Auto: {autoInterval}m" : "Auto: Off";
-        var autoWidth = 92f * uiScale;
-        PlaceToolbarItem(autoWidth);
-        ImGui.SetNextItemWidth(autoWidth);
+        ImGui.SetNextItemWidth(94f * uiScale);
         if (ImGui.BeginCombo("##AutoRescanInterval", autoLabel))
         {
             if (ImGui.Selectable("Off", autoInterval == 0))
@@ -444,53 +493,53 @@ public sealed class MainWindow : Window
 
             ImGui.EndCombo();
         }
-        if (ImGui.IsItemHovered())
+        if (autoInterval >= 5 && ImGui.IsItemHovered())
         {
-            if (autoInterval >= 5)
-            {
-                var nowUtc = DateTimeOffset.UtcNow;
-                var refUtc = GetAutoRescanReferenceUtc(nowUtc);
-                var remaining = TimeSpan.FromMinutes(autoInterval) - (nowUtc - refUtc);
-                var remText = remaining <= TimeSpan.Zero
-                    ? "due (waiting until idle)"
-                    : $"{(int)remaining.TotalMinutes}m {remaining.Seconds:00}s";
-                ImGui.SetTooltip($"Auto-rescan while APF is open: every {autoInterval}m (resets to Off when closed)\nNext scan: {remText}");
-            }
-            else
-            {
-                ImGui.SetTooltip("Auto-rescan periodically while APF is open (Off; resets to Off when closed).");
-            }
+            var nowUtc = DateTimeOffset.UtcNow;
+            var refUtc = GetAutoRescanReferenceUtc(nowUtc);
+            var remaining = TimeSpan.FromMinutes(autoInterval) - (nowUtc - refUtc);
+            var remText = remaining <= TimeSpan.Zero
+                ? "due (waiting until idle)"
+                : $"{(int)remaining.TotalMinutes}m {remaining.Seconds:00}s";
+            ImGui.SetTooltip($"Next auto-scan: {remText}");
         }
 
-        PlaceToolbarItem(ImGui.CalcTextSize("Open Native PF").X + (18f * uiScale));
+        ImGui.SameLine(0, spacing);
         if (ImGui.Button("Open Native PF"))
             scanner.TryOpenNativePartyFinder();
 
-        PlaceToolbarItem(ImGui.CalcTextSize("Clear").X + (18f * uiScale));
-        if (ImGui.Button("Clear"))
-        {
-            scanner.ClearCache();
-            parseCache.Clear();
-            recentlyEndedVenues = Array.Empty<EndedVenueEntry>();
-            cachedEndedRawSnapshot = Array.Empty<EndedPfListing>();
-            cachedTotalRawCount = 0;
-            cachedOtherRawCount = 0;
-            cachedOtherVenueCount = 0;
-            selectedVenueKey = null;
-        }
-
-        PlaceToolbarItem(ImGui.CalcTextSize("Settings").X + (18f * uiScale));
-        if (ImGui.Button("Settings"))
-            openSettings();
-
         if (lifestream.IsLifestreamBusy())
         {
-            PlaceToolbarItem(ImGui.CalcTextSize("Abort Lifestream").X + (18f * uiScale));
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.75f, 0.22f, 0.22f, 1f));
-            if (ImGui.Button("Abort Lifestream"))
+            ImGui.SameLine(0, spacing);
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.76f, 0.22f, 0.22f, 0.96f));
+            if (ImGui.Button("Abort Travel"))
                 lifestream.AbortTravel();
             ImGui.PopStyleColor();
         }
+
+        // Right-aligned Settings Gear Icon Button
+        var curX = ImGui.GetCursorPosX();
+        var rightX = ImGui.GetWindowContentRegionMax().X - gearBtnW;
+        if (rightX > curX + spacing)
+        {
+            ImGui.SameLine();
+            ImGui.SetCursorPosX(rightX);
+        }
+        else
+        {
+            ImGui.SameLine(0, spacing);
+        }
+
+        var gearBg = showSettingsOverlay
+            ? new Vector4(0.24f, 0.52f, 0.82f, 0.98f)
+            : new Vector4(0.20f, 0.22f, 0.28f, 0.92f);
+        ImGui.PushStyleColor(ImGuiCol.Button, gearBg);
+        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.28f, 0.56f, 0.86f, 1f));
+        if (DrawIconButton(FontAwesomeIcon.Cog, "##SettingsGearBtn", new Vector2(gearBtnW, 0)))
+            OpenSettingsOverlay();
+        ImGui.PopStyleColor(2);
+
+        ImGui.PopStyleVar();
     }
 
     private void DrawStatusStrip()
@@ -500,513 +549,754 @@ public sealed class MainWindow : Window
             ? $"Showing {shownCount} of {cachedOtherVenueCount} venues ({cachedOtherRawCount} Other PF listings)"
             : $"Showing {shownCount} of {allVenues.Count} listings ({cachedTotalRawCount} total PF listings)";
 
-        ImGui.TextColored(
-            new Vector4(0.75f, 0.85f, 0.95f, 1f),
-            summary);
-
+        ImGui.TextColored(new Vector4(0.72f, 0.84f, 0.96f, 1f), summary);
         ImGui.SameLine();
-        ImGui.TextDisabled($"| {scanner.StatusText}");
+        ImGui.TextDisabled($"· {scanner.StatusText}");
 
         if (!string.IsNullOrEmpty(lifestream.LastStatusMessage) &&
             (DateTimeOffset.UtcNow - lifestream.LastStatusUtc).TotalSeconds < 12)
         {
             ImGui.SameLine();
-            ImGui.TextColored(new Vector4(0.55f, 0.92f, 0.60f, 1f), $"| {lifestream.LastStatusMessage}");
+            ImGui.TextColored(new Vector4(0.50f, 0.92f, 0.64f, 1f), $"· {lifestream.LastStatusMessage}");
         }
     }
 
-    private void DrawFilterBar()
+    private void DrawLeftSidebar(float width, float height)
     {
         var uiScale = ImGuiHelpers.GlobalScale;
-        var filterAvailW = ImGui.GetContentRegionAvail().X;
-        var filterLineX = 0f;
-        var filterSpacing = 8f * uiScale;
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.10f, 0.11f, 0.14f, 0.96f));
+        ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(0.24f, 0.27f, 0.34f, 0.70f));
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 8f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f * uiScale, 8f * uiScale));
 
-        void PlaceFilterItem(float estimatedWidth, bool isFirst = false)
-        {
-            if (!isFirst && filterLineX + filterSpacing + estimatedWidth <= filterAvailW)
-            {
-                ImGui.SameLine(0, filterSpacing);
-                filterLineX += filterSpacing + estimatedWidth;
-            }
-            else
-            {
-                filterLineX = estimatedWidth;
-            }
-        }
-
-        var dcWidth = 115f * uiScale;
-        PlaceFilterItem(dcWidth, isFirst: true);
-        ImGui.SetNextItemWidth(dcWidth);
-        var dcLabel = string.IsNullOrEmpty(filterOptions.DataCenterFilter) ? "All DCs" : filterOptions.DataCenterFilter;
-        if (ImGui.BeginCombo("##DcFilter", dcLabel))
-        {
-            if (ImGui.Selectable("All DCs", string.IsNullOrEmpty(filterOptions.DataCenterFilter)))
-            {
-                filterOptions.DataCenterFilter = string.Empty;
-                filterVersion++;
-            }
-
-            foreach (var dc in cachedDcs)
-            {
-                if (ImGui.Selectable(dc, string.Equals(filterOptions.DataCenterFilter, dc, StringComparison.OrdinalIgnoreCase)))
-                {
-                    filterOptions.DataCenterFilter = dc;
-                    filterVersion++;
-                }
-            }
-
-            ImGui.EndCombo();
-        }
-
-        var worldWidth = 130f * uiScale;
-        PlaceFilterItem(worldWidth);
-        ImGui.SetNextItemWidth(worldWidth);
-        var worldLabel = string.IsNullOrEmpty(filterOptions.WorldFilter) ? "All Worlds" : filterOptions.WorldFilter;
-        if (ImGui.BeginCombo("##WorldFilter", worldLabel))
-        {
-            if (ImGui.Selectable("All Worlds", string.IsNullOrEmpty(filterOptions.WorldFilter)))
-            {
-                filterOptions.WorldFilter = string.Empty;
-                filterVersion++;
-            }
-
-            foreach (var w in cachedWorlds)
-            {
-                if (ImGui.Selectable(w, string.Equals(filterOptions.WorldFilter, w, StringComparison.OrdinalIgnoreCase)))
-                {
-                    filterOptions.WorldFilter = w;
-                    filterVersion++;
-                }
-            }
-
-            ImGui.EndCombo();
-        }
-
-        var distWidth = 125f * uiScale;
-        PlaceFilterItem(distWidth);
-        ImGui.SetNextItemWidth(distWidth);
-        var distLabel = filterOptions.DistrictFilter is { } d && d != HousingDistrict.Unknown
-            ? d.ToString()
-            : "All Districts";
-        if (ImGui.BeginCombo("##DistFilter", distLabel))
-        {
-            if (ImGui.Selectable("All Districts", filterOptions.DistrictFilter is null))
-            {
-                filterOptions.DistrictFilter = null;
-                filterVersion++;
-            }
-
-            foreach (HousingDistrict hd in new[]
-                     {
-                         HousingDistrict.Mist,
-                         HousingDistrict.LavenderBeds,
-                         HousingDistrict.Goblet,
-                         HousingDistrict.Shirogane,
-                         HousingDistrict.Empyreum,
-                     })
-            {
-                if (ImGui.Selectable(hd.ToString(), filterOptions.DistrictFilter == hd))
-                {
-                    filterOptions.DistrictFilter = hd;
-                    filterVersion++;
-                }
-            }
-
-            ImGui.EndCombo();
-        }
-
-        var sortWidth = 140f * uiScale;
-        PlaceFilterItem(sortWidth);
-        ImGui.SetNextItemWidth(sortWidth);
-        var sortLabel = filterOptions.SortMode switch
-        {
-            VenueSortMode.NameAscending => "Sort: Name (A-Z)",
-            VenueSortMode.OpenNowFirst => "Sort: Open Now",
-            VenueSortMode.RecentlySeen => "Sort: Recently Seen",
-            VenueSortMode.WorldAscending => "Sort: World (A-Z)",
-            VenueSortMode.TimeRemainingDescending => "Sort: Time Left",
-            _ => "Sort: Name (A-Z)",
-        };
-        if (ImGui.BeginCombo("##SortMode", sortLabel))
-        {
-            DrawSortOption("Name (A-Z)", VenueSortMode.NameAscending);
-            DrawSortOption("Open Now", VenueSortMode.OpenNowFirst);
-            DrawSortOption("Recently Seen", VenueSortMode.RecentlySeen);
-            DrawSortOption("World (A-Z)", VenueSortMode.WorldAscending);
-            DrawSortOption("Time Left", VenueSortMode.TimeRemainingDescending);
-            ImGui.EndCombo();
-        }
-
-        PlaceFilterItem(ImGui.CalcTextSize("Hide Non-Venues").X + (28f * uiScale));
-        var hideNonVenues = filterOptions.HideNonVenues;
-        if (ImGui.Checkbox("Hide Non-Venues", ref hideNonVenues))
-        {
-            filterOptions.HideNonVenues = hideNonVenues;
-            filterVersion++;
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Hide listings that appear not to be venues (no location, event time, or web link).");
-
-        PlaceFilterItem(ImGui.CalcTextSize("Has Address").X + (28f * uiScale));
-        var onlyAddr = filterOptions.OnlyWithAddress;
-        if (ImGui.Checkbox("Has Address", ref onlyAddr))
-        {
-            filterOptions.OnlyWithAddress = onlyAddr;
-            filterVersion++;
-        }
-
-        PlaceFilterItem(ImGui.CalcTextSize("Other Tab Only").X + (28f * uiScale));
-        var onlyOther = filterOptions.OnlyOtherCategory;
-        if (ImGui.Checkbox("Other Tab Only", ref onlyOther))
-        {
-            filterOptions.OnlyOtherCategory = onlyOther;
-            filterVersion++;
-        }
-
-        PlaceFilterItem(ImGui.CalcTextSize("Reachable Only").X + (28f * uiScale));
-        var onlyReachable = filterOptions.OnlyReachableRegions;
-        if (ImGui.Checkbox("Reachable Only", ref onlyReachable))
-        {
-            filterOptions.OnlyReachableRegions = onlyReachable;
-            filterVersion++;
-        }
-        if (ImGui.IsItemHovered())
-        {
-            var regionText = string.IsNullOrEmpty(filterOptions.PlayerHomeRegion)
-                ? "Unknown"
-                : filterOptions.PlayerHomeRegion;
-            ImGui.SetTooltip($"Hide venues in regions unreachable from your Home World region ({regionText})");
-        }
-
-        var tagsBtnLabel = showTagBar ? "Hide Tags" : "Show Tags";
-        PlaceFilterItem(ImGui.CalcTextSize(tagsBtnLabel).X + (16f * uiScale));
-        if (ImGui.SmallButton(tagsBtnLabel))
-            showTagBar = !showTagBar;
-
-        var matchModeLabel = filterOptions.RequireAllSelectedTags ? "Tags: ALL" : "Tags: ANY";
-        PlaceFilterItem(ImGui.CalcTextSize(matchModeLabel).X + (16f * uiScale));
-        if (ImGui.SmallButton(matchModeLabel))
-        {
-            filterOptions.RequireAllSelectedTags = !filterOptions.RequireAllSelectedTags;
-            config.RequireAllSelectedTags = filterOptions.RequireAllSelectedTags;
-            saveConfig();
-            filterVersion++;
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Toggle whether selected tag filters require ALL tags or ANY tag.");
-
-        PlaceFilterItem(ImGui.CalcTextSize("Reset Filters").X + (16f * uiScale));
-        if (ImGui.SmallButton("Reset Filters"))
-        {
-            filterOptions.SearchQuery = string.Empty;
-            filterOptions.RequiredTags.Clear();
-            filterOptions.ExcludedTags.Clear();
-            filterOptions.DataCenterFilter = string.Empty;
-            filterOptions.WorldFilter = string.Empty;
-            filterOptions.DistrictFilter = null;
-            filterOptions.OnlyWithAddress = false;
-            filterOptions.OnlyOtherCategory = config.OnlyOtherCategoryByDefault;
-            filterOptions.OnlyReachableRegions = config.OnlyReachableRegionsByDefault;
-            filterOptions.HideNonVenues = config.HideNonVenuesByDefault;
-            RebuildFilterMetadataCaches();
-            filterVersion++;
-        }
-
-        if (!showTagBar)
-            return;
-
-        var availWidth = ImGui.GetContentRegionAvail().X;
-        var lineX = 0f;
-
-        for (var i = 0; i < cachedAllTagNames.Count; i++)
-        {
-            var tag = cachedAllTagNames[i];
-            var isReq = filterOptions.RequiredTags.Contains(tag);
-            var isExc = filterOptions.ExcludedTags.Contains(tag);
-
-            var label = isReq ? $"+ {tag}" : isExc ? $"- {tag}" : tag;
-            var btnWidth = ImGui.CalcTextSize(label).X + 14f;
-
-            if (i > 0 && lineX + btnWidth + 6f < availWidth)
-            {
-                ImGui.SameLine(0, 4f);
-                lineX += btnWidth + 4f;
-            }
-            else
-            {
-                lineX = btnWidth;
-            }
-
-            var bgColor = isReq
-                ? new Vector4(0.18f, 0.56f, 0.28f, 0.95f)
-                : isExc
-                    ? new Vector4(0.66f, 0.20f, 0.20f, 0.95f)
-                    : new Vector4(0.24f, 0.26f, 0.30f, 0.85f);
-
-            ImGui.PushStyleColor(ImGuiCol.Button, bgColor);
-            ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 10f);
-            ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(7f, 2f));
-
-            if (ImGui.Button($"{EscapeImGuiLabel(label)}##tag_{i}"))
-            {
-                if (isReq)
-                {
-                    filterOptions.RequiredTags.Remove(tag);
-                }
-                else
-                {
-                    filterOptions.ExcludedTags.Remove(tag);
-                    filterOptions.RequiredTags.Add(tag);
-                }
-
-                filterVersion++;
-            }
-
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
-            {
-                if (isExc)
-                {
-                    filterOptions.ExcludedTags.Remove(tag);
-                }
-                else
-                {
-                    filterOptions.RequiredTags.Remove(tag);
-                    filterOptions.ExcludedTags.Add(tag);
-                }
-
-                filterVersion++;
-            }
-
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip($"Left-click: Require '{tag}'\nRight-click: Exclude '{tag}'");
-
-            ImGui.PopStyleVar(2);
-            ImGui.PopStyleColor();
-        }
-    }
-
-    private void DrawSortOption(string label, VenueSortMode mode)
-    {
-        if (ImGui.Selectable(label, filterOptions.SortMode == mode))
-        {
-            filterOptions.SortMode = mode;
-            filterVersion++;
-        }
-    }
-
-    private void DrawVenueTable(float height)
-    {
-        if (visibleVenues.Count == 0)
-        {
-            ImGui.BeginChild("EmptyVenueList", new Vector2(0, height), true);
-            ImGui.Spacing();
-            ImGui.TextWrapped(allVenues.Count == 0
-                ? "No Party Finder listings captured yet. Click 'Scan PF' above or open the in-game Party Finder (Other tab) to populate venues."
-                : "No venues match your current search/tag filters.");
-            ImGui.EndChild();
-            return;
-        }
-
-        const ImGuiTableFlags flags =
-            ImGuiTableFlags.BordersInnerV
-            | ImGuiTableFlags.RowBg
-            | ImGuiTableFlags.ScrollY
-            | ImGuiTableFlags.Resizable
-            | ImGuiTableFlags.SizingStretchProp;
-
-        if (!ImGui.BeginTable("VenueTableV2", 7, flags, new Vector2(0, height)))
-            return;
-
-        var uiScale = ImGuiHelpers.GlobalScale;
-        var now = DateTimeOffset.UtcNow;
-        ImGui.TableSetupScrollFreeze(0, 1);
-        ImGui.TableSetupColumn("Venue", ImGuiTableColumnFlags.WidthStretch, 1.45f);
-        ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch, 2.35f);
-        ImGui.TableSetupColumn("Ads", ImGuiTableColumnFlags.WidthFixed, 40f * uiScale);
-        ImGui.TableSetupColumn("Time", ImGuiTableColumnFlags.WidthFixed, 112f * uiScale);
-        ImGui.TableSetupColumn("Tags", ImGuiTableColumnFlags.WidthStretch, 1.45f);
-        ImGui.TableSetupColumn("Location", ImGuiTableColumnFlags.WidthStretch, 1.30f);
-        ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, 224f * uiScale);
-        ImGui.TableHeadersRow();
-
-        var selectedIdx = -1;
-        if (scrollToSelectedPending && selectedVenueKey is not null)
-        {
-            for (var k = 0; k < visibleVenues.Count; k++)
-            {
-                if (string.Equals(visibleVenues[k].ConsolidationKey, selectedVenueKey, StringComparison.OrdinalIgnoreCase))
-                {
-                    selectedIdx = k;
-                    break;
-                }
-            }
-
-            if (selectedIdx < 0)
-                scrollToSelectedPending = false;
-        }
-
-        var tableViewTopY = ImGui.GetWindowPos().Y + ImGui.GetFrameHeightWithSpacing();
-        var tableViewBottomY = ImGui.GetWindowPos().Y + ImGui.GetWindowHeight();
-
-        var clipper = new ImGuiListClipper();
-        clipper.Begin(visibleVenues.Count);
+        var visible = ImGui.BeginChild("##LeftSidebar", new Vector2(width, height), true);
         try
         {
-            while (clipper.Step())
+            if (!visible)
+                return;
+
+            ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 6f);
+            try
             {
-                for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
+                // 1. Reset Filters at the very top
+                var hasActiveFilter = !string.IsNullOrEmpty(filterOptions.SearchQuery) ||
+                                      filterOptions.RequiredTags.Count > 0 ||
+                                      filterOptions.ExcludedTags.Count > 0 ||
+                                      !string.IsNullOrEmpty(filterOptions.DataCenterFilter) ||
+                                      !string.IsNullOrEmpty(filterOptions.WorldFilter) ||
+                                      filterOptions.DistrictFilter is not null ||
+                                      filterOptions.OnlyOutdoorLocations ||
+                                      filterOptions.OnlyWithAddress ||
+                                      filterOptions.OnlyOtherCategory != config.OnlyOtherCategoryByDefault ||
+                                      filterOptions.OnlyReachableRegions != config.OnlyReachableRegionsByDefault ||
+                                      filterOptions.HideNonVenues != config.HideNonVenuesByDefault;
+
+                var resetBg = hasActiveFilter
+                    ? new Vector4(0.46f, 0.24f, 0.26f, 0.92f)
+                    : new Vector4(0.18f, 0.20f, 0.25f, 0.80f);
+                var resetHover = hasActiveFilter
+                    ? new Vector4(0.58f, 0.28f, 0.30f, 1.0f)
+                    : new Vector4(0.24f, 0.26f, 0.32f, 0.92f);
+                ImGui.PushStyleColor(ImGuiCol.Button, resetBg);
+                ImGui.PushStyleColor(ImGuiCol.ButtonHovered, resetHover);
+                if (ImGui.Button("Reset Filters", new Vector2(-1, 24f * uiScale)))
                 {
-                    var venue = visibleVenues[i];
-                    var isSelected = string.Equals(selectedVenueKey, venue.ConsolidationKey, StringComparison.OrdinalIgnoreCase);
+                    filterOptions.SearchQuery = string.Empty;
+                    filterOptions.RequiredTags.Clear();
+                    filterOptions.ExcludedTags.Clear();
+                    filterOptions.DataCenterFilter = string.Empty;
+                    filterOptions.WorldFilter = string.Empty;
+                    filterOptions.DistrictFilter = null;
+                    filterOptions.OnlyOutdoorLocations = false;
+                    filterOptions.OnlyWithAddress = false;
+                    filterOptions.OnlyOtherCategory = config.OnlyOtherCategoryByDefault;
+                    filterOptions.OnlyReachableRegions = config.OnlyReachableRegionsByDefault;
+                    filterOptions.HideNonVenues = config.HideNonVenuesByDefault;
+                    RebuildFilterMetadataCaches();
+                    filterVersion++;
+                }
+                ImGui.PopStyleColor(2);
 
-                    ImGui.PushID(i);
-                    ImGui.TableNextRow();
+                ImGui.Spacing();
 
-                    // Column 1: Venue Name + optional [Not Venue?] badge
-                    ImGui.TableNextColumn();
-                    if (!venue.IsLikelyVenue)
-                        ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.62f, 0.62f, 0.66f, 1f));
+                // 2. Toggle Buttons with Indicator Lights
+                if (DrawLedToggleButton("Hide Non-Venues", filterOptions.HideNonVenues))
+                {
+                    filterOptions.HideNonVenues = !filterOptions.HideNonVenues;
+                    filterVersion++;
+                }
 
-                    var rowClicked = ImGui.Selectable(
-                        $"{EscapeImGuiLabel(venue.DisplayName)}##sel",
-                        isSelected,
-                        ImGuiSelectableFlags.SpanAllColumns | ImGuiSelectableFlags.AllowItemOverlap,
-                        new Vector2(0, 0));
+                if (DrawLedToggleButton("Has Address", filterOptions.OnlyWithAddress))
+                {
+                    filterOptions.OnlyWithAddress = !filterOptions.OnlyWithAddress;
+                    filterVersion++;
+                }
 
-                    if (!venue.IsLikelyVenue)
-                        ImGui.PopStyleColor();
+                if (DrawLedToggleButton("Other Tab Only", filterOptions.OnlyOtherCategory))
+                {
+                    filterOptions.OnlyOtherCategory = !filterOptions.OnlyOtherCategory;
+                    filterVersion++;
+                }
 
-                    if (rowClicked)
+                if (DrawLedToggleButton("Reachable Only", filterOptions.OnlyReachableRegions))
+                {
+                    filterOptions.OnlyReachableRegions = !filterOptions.OnlyReachableRegions;
+                    filterVersion++;
+                }
+
+                ImGui.Spacing();
+                ImGui.Separator();
+                ImGui.Spacing();
+
+                // 3. Filter Dropdowns (DC / World / District + Outdoor)
+                ImGui.SetNextItemWidth(-1);
+                var dcLabel = string.IsNullOrEmpty(filterOptions.DataCenterFilter) ? "All Data Centers" : filterOptions.DataCenterFilter;
+                if (ImGui.BeginCombo("##DcFilter", dcLabel))
+                {
+                    if (ImGui.Selectable("All Data Centers", string.IsNullOrEmpty(filterOptions.DataCenterFilter)))
                     {
-                        selectedVenueKey = isSelected ? null : venue.ConsolidationKey;
-                        scrollToSelectedPending = !isSelected;
+                        filterOptions.DataCenterFilter = string.Empty;
+                        filterVersion++;
                     }
 
-                    if (scrollToSelectedPending && i == selectedIdx)
+                    foreach (var dc in cachedDcs)
                     {
-                        var itemMinY = ImGui.GetItemRectMin().Y;
-                        var itemMaxY = ImGui.GetItemRectMax().Y;
-                        if (itemMaxY > tableViewBottomY || itemMinY < tableViewTopY)
-                            ImGui.SetScrollHereY(0.75f);
-
-                        scrollToSelectedPending = false;
-                    }
-
-                    if (ImGui.IsItemHovered())
-                    {
-                        ImGui.BeginTooltip();
-                        ImGui.PushTextWrapPos(460f);
-                        if (!venue.IsLikelyVenue)
+                        if (ImGui.Selectable(dc, string.Equals(filterOptions.DataCenterFilter, dc, StringComparison.OrdinalIgnoreCase)))
                         {
-                            ImGui.TextColored(new Vector4(0.92f, 0.72f, 0.48f, 1f), "Likely not a venue (no location, event time, or web link)");
-                            ImGui.Separator();
+                            filterOptions.DataCenterFilter = dc;
+                            filterVersion++;
                         }
-                        ImGui.TextUnformatted(venue.PrimaryNormalizedDescription);
-                        ImGui.PopTextWrapPos();
-                        ImGui.EndTooltip();
                     }
 
-                    if (!venue.IsLikelyVenue)
+                    ImGui.EndCombo();
+                }
+
+                ImGui.SetNextItemWidth(-1);
+                var worldLabel = string.IsNullOrEmpty(filterOptions.WorldFilter) ? "All Worlds" : filterOptions.WorldFilter;
+                if (ImGui.BeginCombo("##WorldFilter", worldLabel))
+                {
+                    if (ImGui.Selectable("All Worlds", string.IsNullOrEmpty(filterOptions.WorldFilter)))
                     {
-                        ImGui.SameLine(0, 6f);
-                        ImGui.TextColored(new Vector4(0.76f, 0.58f, 0.44f, 0.92f), "[Not Venue?]");
+                        filterOptions.WorldFilter = string.Empty;
+                        filterVersion++;
                     }
 
-                    // Column 2: Generous Flavor Description
-                    ImGui.TableNextColumn();
-                    if (!string.IsNullOrWhiteSpace(venue.FlavorDescription))
+                    foreach (var w in cachedWorlds)
                     {
-                        var descColor = venue.IsLikelyVenue
-                            ? new Vector4(0.84f, 0.86f, 0.90f, 1f)
-                            : new Vector4(0.60f, 0.60f, 0.64f, 1f);
-                        ImGui.PushStyleColor(ImGuiCol.Text, descColor);
-                        ImGui.TextUnformatted(venue.FlavorDescription);
-                        ImGui.PopStyleColor();
+                        if (ImGui.Selectable(w, string.Equals(filterOptions.WorldFilter, w, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            filterOptions.WorldFilter = w;
+                            filterVersion++;
+                        }
                     }
-                    else
+
+                    ImGui.EndCombo();
+                }
+
+                ImGui.SetNextItemWidth(-1);
+                var distLabel = filterOptions.OnlyOutdoorLocations
+                    ? "Outdoor / World"
+                    : (filterOptions.DistrictFilter is { } d && d != HousingDistrict.Unknown ? FormatDistrictDisplay(d) : "All Locations");
+                if (ImGui.BeginCombo("##DistFilter", distLabel))
+                {
+                    if (ImGui.Selectable("All Locations", filterOptions.DistrictFilter is null && !filterOptions.OnlyOutdoorLocations))
                     {
-                        ImGui.TextDisabled("-");
+                        filterOptions.DistrictFilter = null;
+                        filterOptions.OnlyOutdoorLocations = false;
+                        filterVersion++;
                     }
 
-                    // Column 3: Shouter count
-                    ImGui.TableNextColumn();
-                    if (venue.ShouterCount > 1)
-                        ImGui.TextColored(new Vector4(1.0f, 0.82f, 0.35f, 1f), $"{venue.ShouterCount}x");
-                    else
-                        ImGui.TextDisabled("1x");
-
-                    // Column 3: Event Time (converted to Local Time)
-                    ImGui.TableNextColumn();
-                    DrawScheduleCell(venue.Schedule, now);
-
-                    // Column 4: Tags
-                    ImGui.TableNextColumn();
-                    DrawCompactTags(venue.Tags);
-
-                    // Column 4: Location
-                    ImGui.TableNextColumn();
-                    if (venue.Address is { } addr)
+                    if (ImGui.Selectable("Outdoor / World", filterOptions.OnlyOutdoorLocations))
                     {
-                        var locColor = addr.IsNavigable
-                            ? new Vector4(0.62f, 0.90f, 1.0f, 1f)
-                            : new Vector4(0.80f, 0.72f, 0.50f, 1f);
-                        ImGui.TextColored(locColor, addr.DisplayString);
+                        filterOptions.DistrictFilter = null;
+                        filterOptions.OnlyOutdoorLocations = true;
+                        filterVersion++;
                     }
-                    else
+
+                    foreach (HousingDistrict hd in new[]
+                             {
+                                 HousingDistrict.Mist,
+                                 HousingDistrict.LavenderBeds,
+                                 HousingDistrict.Goblet,
+                                 HousingDistrict.Shirogane,
+                                 HousingDistrict.Empyreum,
+                             })
                     {
-                        ImGui.TextDisabled("No address parsed");
+                        if (ImGui.Selectable(FormatDistrictDisplay(hd), !filterOptions.OnlyOutdoorLocations && filterOptions.DistrictFilter == hd))
+                        {
+                            filterOptions.OnlyOutdoorLocations = false;
+                            filterOptions.DistrictFilter = hd;
+                            filterVersion++;
+                        }
                     }
 
-                    // Column 5: Actions
-                    ImGui.TableNextColumn();
-                    DrawRowActions(venue);
+                    ImGui.EndCombo();
+                }
 
-                    ImGui.PopID();
+                ImGui.Spacing();
+                ImGui.Separator();
+                ImGui.Spacing();
+
+                // 4. Tags Header + ANY/ALL Toggle
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextColored(new Vector4(0.68f, 0.74f, 0.84f, 1f), "TAGS");
+                var modeLabel = filterOptions.RequireAllSelectedTags ? "Match: ALL" : "Match: ANY";
+                var modeW = ImGui.CalcTextSize(modeLabel).X + (16f * uiScale);
+                ImGui.SameLine(Math.Max(52f * uiScale, ImGui.GetContentRegionAvail().X + ImGui.GetCursorPosX() - modeW));
+                ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.20f, 0.25f, 0.34f, 0.92f));
+                if (ImGui.SmallButton(modeLabel))
+                {
+                    filterOptions.RequireAllSelectedTags = !filterOptions.RequireAllSelectedTags;
+                    config.RequireAllSelectedTags = filterOptions.RequireAllSelectedTags;
+                    saveConfig();
+                    filterVersion++;
+                }
+                ImGui.PopStyleColor();
+
+                // Reserve space at bottom for Web Enhancement + Sort dropdowns
+                var bottomFooterHeight = (config.EnableWebVenueDirectories ? 64f : 34f) * uiScale;
+                var tagsListHeight = Math.Max(64f * uiScale, ImGui.GetContentRegionAvail().Y - bottomFooterHeight);
+
+                ImGui.BeginChild("##SidebarTagsScroll", new Vector2(-1, tagsListHeight), false);
+                try
+                {
+                    for (var i = 0; i < cachedAllTagNames.Count; i++)
+                    {
+                        var tag = cachedAllTagNames[i];
+                        DrawSidebarLedTagButton(tag, i);
+                    }
+                }
+                finally
+                {
+                    ImGui.EndChild();
+                }
+
+                ImGui.Separator();
+                ImGui.Spacing();
+
+                // 5. Pinned Bottom: Web Enhancement above Sort
+                if (config.EnableWebVenueDirectories)
+                {
+                    ImGui.SetNextItemWidth(-1);
+                    var webLabel = config.WebVenueMode switch
+                    {
+                        WebVenueDisplayMode.IncludeLiveConfirmed => "Web: +Live Open",
+                        WebVenueDisplayMode.IncludeScheduledOpen => "Web: +Scheduled",
+                        _ => "Web: Enrich PF",
+                    };
+                    if (ImGui.BeginCombo("##WebVenueMode", webLabel))
+                    {
+                        DrawWebModeOption("Enrich PF Only", WebVenueDisplayMode.EnrichOnly);
+                        DrawWebModeOption("+Live (Confirmed Open)", WebVenueDisplayMode.IncludeLiveConfirmed);
+                        DrawWebModeOption("+Sched (Scheduled / 24/7)", WebVenueDisplayMode.IncludeScheduledOpen);
+                        ImGui.EndCombo();
+                    }
+                }
+
+                ImGui.SetNextItemWidth(-1);
+                var sortLabel = filterOptions.SortMode switch
+                {
+                    VenueSortMode.NameAscending => "Sort: Name (A-Z)",
+                    VenueSortMode.OpenNowFirst => "Sort: Open Now",
+                    VenueSortMode.RecentlySeen => "Sort: Recently Seen",
+                    VenueSortMode.WorldAscending => "Sort: World (A-Z)",
+                    VenueSortMode.TimeRemainingDescending => "Sort: Time Left",
+                    _ => "Sort: Name (A-Z)",
+                };
+                if (ImGui.BeginCombo("##SortMode", sortLabel))
+                {
+                    DrawSortOption("Name (A-Z)", VenueSortMode.NameAscending);
+                    DrawSortOption("Open Now", VenueSortMode.OpenNowFirst);
+                    DrawSortOption("Recently Seen", VenueSortMode.RecentlySeen);
+                    DrawSortOption("World (A-Z)", VenueSortMode.WorldAscending);
+                    DrawSortOption("Time Left", VenueSortMode.TimeRemainingDescending);
+                    ImGui.EndCombo();
                 }
             }
-            if (scrollToSelectedPending && selectedIdx >= 0)
+            finally
             {
-                var rowHeight = clipper.ItemsHeight > 1f ? clipper.ItemsHeight : ImGui.GetFrameHeightWithSpacing();
-                var visibleHeight = Math.Max(rowHeight, ImGui.GetWindowHeight() - ImGui.GetFrameHeightWithSpacing());
-                var targetScrollY = Math.Max(0f, ((selectedIdx + 1) * rowHeight) - (visibleHeight * 0.75f));
-                ImGui.SetScrollY(targetScrollY);
-                scrollToSelectedPending = false;
+                ImGui.PopStyleVar();
             }
         }
         finally
         {
-            clipper.End();
+            ImGui.EndChild();
+            ImGui.PopStyleVar(2);
+            ImGui.PopStyleColor(2);
         }
-
-        ImGui.EndTable();
     }
 
-    private void DrawCompactTags(IReadOnlyList<string> tags)
+    private void DrawRightWorkspace(float width, float height, bool overlayOpen)
     {
-        if (tags.Count == 0)
+        ImGui.BeginChild(
+            "##RightWorkspace",
+            new Vector2(width, height),
+            false,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+        try
         {
-            ImGui.TextDisabled("-");
-            return;
+            var selected = selectedVenueKey is null
+                ? null
+                : visibleVenues.FirstOrDefault(v =>
+                    string.Equals(v.ConsolidationKey, selectedVenueKey, StringComparison.OrdinalIgnoreCase));
+
+            var uiScale = ImGuiHelpers.GlobalScale;
+            var hasEnded = recentlyEndedVenues.Count > 0;
+            var availY = ImGui.GetContentRegionAvail().Y;
+            var minListHeight = 130f * uiScale;
+            var itemSpacingY = ImGui.GetStyle().ItemSpacing.Y;
+            var splitterH = Math.Max(6f, 6f * uiScale);
+            var smallBtnH = ImGui.GetTextLineHeight() + (2f * uiScale);
+
+            var detailSplitterOverhead = selected is not null
+                ? (itemSpacingY * 2f) + splitterH
+                : 0f;
+            var endedHeaderOverhead = !hasEnded
+                ? 0f
+                : (showRecentlyEnded
+                    ? (itemSpacingY * 3f) + splitterH + smallBtnH + (2f * uiScale)
+                    : itemSpacingY + smallBtnH + (2f * uiScale));
+
+            var desiredDetailHeight = selected is not null ? config.DetailPaneHeight * uiScale : 0f;
+            var desiredEndedHeight = hasEnded && showRecentlyEnded ? config.RecentlyEndedPaneHeight * uiScale : 0f;
+
+            var maxBottomPanes = Math.Max(0f, availY - minListHeight - detailSplitterOverhead - endedHeaderOverhead);
+            var desiredTotalBottom = desiredDetailHeight + desiredEndedHeight;
+            var clampRatio = desiredTotalBottom > maxBottomPanes && desiredTotalBottom > 1f
+                ? maxBottomPanes / desiredTotalBottom
+                : 1f;
+
+            var detailHeight = MathF.Floor(desiredDetailHeight * clampRatio);
+            var endedPaneHeight = MathF.Floor(desiredEndedHeight * clampRatio);
+            var listHeight = MathF.Floor(Math.Max(
+                minListHeight,
+                availY - detailHeight - endedPaneHeight - detailSplitterOverhead - endedHeaderOverhead));
+
+            DrawTwoLineVenueList(listHeight, overlayOpen);
+
+            if (selected is not null)
+            {
+                DrawHorizontalSplitter(
+                    "##DetailPaneSplitter",
+                    config.DetailPaneHeight,
+                    defaultUnscaledHeight: 230f,
+                    minUnscaled: 120f,
+                    maxUnscaled: 620f,
+                    uiScale,
+                    next => config.DetailPaneHeight = next);
+                DrawVenueDetailPane(selected, Math.Max(90f * uiScale, detailHeight));
+            }
+
+            if (hasEnded)
+            {
+                if (showRecentlyEnded)
+                {
+                    DrawHorizontalSplitter(
+                        "##RecentlyEndedSplitter",
+                        config.RecentlyEndedPaneHeight,
+                        defaultUnscaledHeight: 140f,
+                        minUnscaled: 72f,
+                        maxUnscaled: 520f,
+                        uiScale,
+                        next => config.RecentlyEndedPaneHeight = next);
+                }
+
+                DrawRecentlyEndedSection(Math.Max(56f * uiScale, endedPaneHeight));
+            }
         }
-
-        var shown = Math.Min(tags.Count, 5);
-        for (var i = 0; i < shown; i++)
+        finally
         {
-            if (i > 0)
-                ImGui.SameLine(0, 4);
-
-            ImGui.TextColored(GetTagColor(tags[i]), $"[{tags[i]}]");
-        }
-
-        if (tags.Count > shown)
-        {
-            ImGui.SameLine(0, 4);
-            ImGui.TextDisabled($"+{tags.Count - shown}");
+            ImGui.EndChild();
         }
     }
 
-    private void DrawRowActions(ConsolidatedVenue venue)
+    private void DrawTwoLineVenueList(float height, bool overlayOpen)
+    {
+        var uiScale = ImGuiHelpers.GlobalScale;
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.08f, 0.09f, 0.12f, 0.94f));
+        ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(0.24f, 0.27f, 0.34f, 0.65f));
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 8f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(6f * uiScale, 6f * uiScale));
+
+        var visible = ImGui.BeginChild("##TwoLineVenueList", new Vector2(0, height), true);
+        try
+        {
+            if (!visible)
+                return;
+
+            if (visibleVenues.Count == 0)
+            {
+                ImGui.Spacing();
+                ImGui.TextWrapped(allVenues.Count == 0
+                    ? "No Party Finder listings captured yet. Click 'Scan PF' above or open the in-game Party Finder (Other tab) to populate venues."
+                    : "No venues match your current search or sidebar filters.");
+                return;
+            }
+
+            var selectedIdx = -1;
+            if (scrollToSelectedPending && selectedVenueKey is not null)
+            {
+                for (var k = 0; k < visibleVenues.Count; k++)
+                {
+                    if (string.Equals(visibleVenues[k].ConsolidationKey, selectedVenueKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedIdx = k;
+                        break;
+                    }
+                }
+
+                if (selectedIdx < 0)
+                    scrollToSelectedPending = false;
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            var cardHeight = MathF.Round(56f * uiScale);
+            var cardGap = MathF.Round(4f * uiScale);
+            var rowStep = cardHeight + cardGap;
+
+            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(0f, cardGap));
+            var clipper = new ImGuiListClipper();
+            clipper.Begin(visibleVenues.Count, rowStep);
+            try
+            {
+                var listTopY = ImGui.GetWindowPos().Y;
+                var listBottomY = listTopY + ImGui.GetWindowHeight();
+
+                while (clipper.Step())
+                {
+                    for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
+                    {
+                        DrawTwoLineVenueCard(visibleVenues[i], i, cardHeight, now, uiScale, selectedIdx, listTopY, listBottomY, overlayOpen);
+                    }
+                }
+
+                if (scrollToSelectedPending && selectedIdx >= 0)
+                {
+                    var visibleH = Math.Max(rowStep, ImGui.GetWindowHeight());
+                    var targetScrollY = Math.Max(0f, ((selectedIdx + 1) * rowStep) - (visibleH * 0.72f));
+                    ImGui.SetScrollY(targetScrollY);
+                    scrollToSelectedPending = false;
+                }
+            }
+            finally
+            {
+                clipper.End();
+                ImGui.PopStyleVar();
+            }
+        }
+        finally
+        {
+            ImGui.EndChild();
+            ImGui.PopStyleVar(2);
+            ImGui.PopStyleColor(2);
+        }
+    }
+
+    private void DrawTwoLineVenueCard(
+        ConsolidatedVenue venue,
+        int rowIndex,
+        float cardHeight,
+        DateTimeOffset nowUtc,
+        float uiScale,
+        int selectedIdx,
+        float listTopY,
+        float listBottomY,
+        bool overlayOpen)
+    {
+        ImGui.PushID(rowIndex);
+        var isSelected = string.Equals(selectedVenueKey, venue.ConsolidationKey, StringComparison.OrdinalIgnoreCase);
+        var cardWidth = Math.Max(120f, ImGui.GetContentRegionAvail().X);
+        var cardMin = ImGui.GetCursorScreenPos();
+        var cardMax = new Vector2(cardMin.X + cardWidth, cardMin.Y + cardHeight);
+        var drawList = ImGui.GetWindowDrawList();
+
+        // Reserve full card rect and advance cursor cleanly so clipper row stride stays exact
+        ImGui.Dummy(new Vector2(cardWidth, cardHeight));
+        if (scrollToSelectedPending && rowIndex == selectedIdx)
+        {
+            if (cardMax.Y > listBottomY || cardMin.Y < listTopY)
+                ImGui.SetScrollHereY(0.75f);
+            scrollToSelectedPending = false;
+        }
+
+        var mousePos = ImGui.GetMousePos();
+        var cardHovered = !overlayOpen &&
+                          ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByPopup) &&
+                          mousePos.X >= cardMin.X && mousePos.X <= cardMax.X &&
+                          mousePos.Y >= cardMin.Y && mousePos.Y <= cardMax.Y;
+
+        var bgCol = isSelected
+            ? new Vector4(0.17f, 0.24f, 0.34f, 0.96f)
+            : cardHovered
+                ? new Vector4(0.14f, 0.16f, 0.22f, 0.95f)
+                : (rowIndex % 2 == 0
+                    ? new Vector4(0.11f, 0.12f, 0.16f, 0.90f)
+                    : new Vector4(0.125f, 0.135f, 0.175f, 0.90f));
+        var borderCol = isSelected
+            ? new Vector4(0.38f, 0.68f, 0.98f, 0.95f)
+            : new Vector4(0.22f, 0.25f, 0.32f, 0.55f);
+
+        drawList.AddRectFilled(cardMin, cardMax, ImGui.GetColorU32(bgCol), 6f);
+        drawList.AddRect(cardMin, cardMax, ImGui.GetColorU32(borderCol), 6f, 0, isSelected ? 1.5f : 1f);
+        if (isSelected)
+        {
+            drawList.AddRectFilled(
+                cardMin,
+                new Vector2(cardMin.X + (3.5f * uiScale), cardMax.Y),
+                ImGui.GetColorU32(new Vector4(0.40f, 0.75f, 1.0f, 1f)),
+                6f);
+        }
+
+        var padX = 10f * uiScale;
+        var line1Y = cardMin.Y + (6f * uiScale);
+        var line2Y = cardMin.Y + (30f * uiScale);
+        var savedCursor = ImGui.GetCursorScreenPos();
+        var buttonOrTagHovered = false;
+        var buttonOrTagClicked = false;
+
+        // ── LINE 1: Bold Venue Name + Source Chip + Greyed Description + Right-Aligned Time + PF Hexagon/Flag Icon ──
+        var hasPfEntry = !venue.IsWebOnly && venue.PrimaryListingId != 0 && venue.Shouters.Count > 0;
+        var pfIconSize = hasPfEntry ? MathF.Round(19f * uiScale) : 0f;
+        var timeRightX = hasPfEntry
+            ? (cardMax.X - padX - pfIconSize - (7f * uiScale))
+            : (cardMax.X - padX);
+
+        if (hasPfEntry)
+        {
+            var pfMin = new Vector2(cardMax.X - padX - pfIconSize, line1Y - (0.5f * uiScale));
+            ImGui.SetCursorScreenPos(pfMin);
+            var pfClicked = ImGui.InvisibleButton($"##pf_hex_{rowIndex}", new Vector2(pfIconSize, pfIconSize));
+            var pfHovered = ImGui.IsItemHovered();
+            var pfActive = ImGui.IsItemActive();
+
+            DrawPfHexagonFlagIcon(drawList, pfMin, pfIconSize, pfHovered, pfActive, uiScale);
+
+            if (pfHovered)
+            {
+                buttonOrTagHovered = true;
+                ImGui.BeginTooltip();
+                ImGui.PushTextWrapPos(460f * uiScale);
+                var primaryShouter = venue.Shouters[0];
+                var remSec = venue.GetEffectiveMaxSecondsRemaining(nowUtc);
+                var remPart = remSec > 0 ? $" · ends in {FormatEndsInShort(remSec)}" : string.Empty;
+                var extraPart = venue.ShouterCount > 1 ? $" (+{venue.ShouterCount - 1} more)" : string.Empty;
+                ImGui.TextDisabled($"{primaryShouter.Raw.CreatorName} @ {primaryShouter.Raw.CurrentWorld}{remPart}{extraPart}");
+                ImGui.TextUnformatted(config.ShowRawDescriptionToggle ? venue.PrimaryRawDescription : venue.PrimaryNormalizedDescription);
+                ImGui.PopTextWrapPos();
+                ImGui.EndTooltip();
+            }
+
+            if (pfClicked)
+            {
+                buttonOrTagClicked = true;
+                scanner.TryOpenListingInNativePf(venue.PrimaryListingId);
+            }
+        }
+
+        var scheduleDisplay = venue.Schedule?.FormatForLocalDisplay(nowUtc, TimeZoneInfo.Local, config.Use24HourTime);
+        var hasSchedule = scheduleDisplay is not null && scheduleDisplay.Status != ScheduleStatus.Unknown;
+        var timeText = hasSchedule ? scheduleDisplay!.ShortText : (venue.ScheduleHint ?? string.Empty);
+        var timeWidth = string.IsNullOrEmpty(timeText) ? 0f : ImGui.CalcTextSize(timeText).X + (12f * uiScale);
+        var line1RightLimit = timeRightX - timeWidth;
+
+        // Draw Time just left of the PF icon on Line 1 (passive text: clicking opens bottom Detail Pane)
+        if (!string.IsNullOrEmpty(timeText))
+        {
+            var tSize = ImGui.CalcTextSize(timeText);
+            var tPos = new Vector2(timeRightX - tSize.X, line1Y + (1f * uiScale));
+            var tColor = hasSchedule
+                ? GetScheduleColor(scheduleDisplay!.Status)
+                : new Vector4(0.78f, 0.76f, 0.90f, 1f);
+            drawList.AddText(tPos, ImGui.GetColorU32(tColor), timeText);
+
+            if (cardHovered && !buttonOrTagHovered &&
+                mousePos.X >= tPos.X - 4f && mousePos.X <= timeRightX + 2f &&
+                mousePos.Y >= line1Y && mousePos.Y <= line1Y + (20f * uiScale) &&
+                hasSchedule && !string.IsNullOrEmpty(scheduleDisplay!.TooltipText))
+            {
+                ImGui.SetTooltip(scheduleDisplay.TooltipText);
+            }
+        }
+
+        // Draw Bold Venue Name on left of Line 1
+        var curX = cardMin.X + padX;
+        var nameColor = venue.IsLikelyVenue
+            ? new Vector4(0.96f, 0.97f, 1.0f, 1f)
+            : new Vector4(0.66f, 0.66f, 0.70f, 1f);
+        var maxNameW = Math.Max(80f * uiScale, (line1RightLimit - curX) * 0.52f);
+        var nameWidth = DrawBoldTitleText(drawList, new Vector2(curX, line1Y - (1f * uiScale)), venue.DisplayName, nameColor, maxNameW, uiScale);
+        curX += nameWidth + (8f * uiScale);
+
+        // Compact source chip: PF/V, PF(x2)/P, PF(x2)/V/P, V, P (hidden when plain single PF ad)
+        if (venue.IsWebOnly || venue.ShouterCount > 1 || venue.WebSources.Count > 0)
+        {
+            var srcLabel = FormatSourceColumnLabel(venue);
+            var srcSize = ImGui.CalcTextSize(srcLabel);
+            var chipW = srcSize.X + (10f * uiScale);
+            if (curX + chipW < line1RightLimit)
+            {
+                var chipMin = new Vector2(curX, line1Y + (1f * uiScale));
+                var chipMax = new Vector2(curX + chipW, line1Y + (18f * uiScale));
+                var chipTextCol = venue.IsWebOnly
+                    ? (venue.IsWebLiveConfirmed ? new Vector4(0.42f, 0.92f, 0.86f, 1f) : new Vector4(0.96f, 0.78f, 0.42f, 1f))
+                    : (venue.ShouterCount > 1 ? new Vector4(1.0f, 0.84f, 0.38f, 1f) : new Vector4(0.58f, 0.88f, 0.94f, 1f));
+                drawList.AddRectFilled(chipMin, chipMax, ImGui.GetColorU32(new Vector4(chipTextCol.X * 0.25f, chipTextCol.Y * 0.25f, chipTextCol.Z * 0.25f, 0.75f)), 8f);
+                drawList.AddText(new Vector2(curX + (5f * uiScale), line1Y + (1f * uiScale)), ImGui.GetColorU32(chipTextCol), srcLabel);
+                curX += chipW + (8f * uiScale);
+            }
+        }
+
+        // Optional [Hiring Only] / [Not Venue?] badge when Hide Non-Venues is unchecked
+        if (!venue.IsLikelyVenue)
+        {
+            var flagLabel = venue.IsHiringOnly ? "[Hiring Only]" : "[Not Venue?]";
+            var flagSize = ImGui.CalcTextSize(flagLabel);
+            if (curX + flagSize.X < line1RightLimit)
+            {
+                drawList.AddText(
+                    new Vector2(curX, line1Y + (1f * uiScale)),
+                    ImGui.GetColorU32(new Vector4(0.86f, 0.64f, 0.44f, 0.95f)),
+                    flagLabel);
+                curX += flagSize.X + (8f * uiScale);
+            }
+        }
+
+        // Non-bold, slightly greyed single-line Description (clicking opens bottom Detail Pane)
+        var descText = !string.IsNullOrWhiteSpace(venue.FlavorDescription)
+            ? venue.FlavorDescription.Replace('\n', ' ').Replace('\r', ' ')
+            : string.Empty;
+        var availDescW = line1RightLimit - curX;
+        if (!string.IsNullOrEmpty(descText) && availDescW > 36f * uiScale)
+        {
+            var clippedDesc = ClipSingleLineText(descText, availDescW);
+            var descPos = new Vector2(curX, line1Y + (1.5f * uiScale));
+            var descCol = venue.IsLikelyVenue
+                ? new Vector4(0.70f, 0.73f, 0.79f, 0.96f)
+                : new Vector4(0.54f, 0.56f, 0.60f, 0.90f);
+            drawList.AddText(descPos, ImGui.GetColorU32(descCol), clippedDesc);
+        }
+
+        // ── LINE 2: Dynamic Tag Bubbles on Left + Globe Icon & Clickable Location on Far Right ──
+        var locLabel = venue.Address?.DisplayString ?? "No Location";
+        var locTextW = ImGui.CalcTextSize(locLabel).X;
+        var locBtnW = locTextW + (16f * uiScale);
+        var hasWeb = venue.Urls.Count > 0;
+        var globeBtnW = hasWeb ? (26f * uiScale) : 0f;
+        var rightClusterW = locBtnW + (hasWeb ? globeBtnW + (5f * uiScale) : 0f);
+        var rightClusterX = Math.Max(cardMin.X + padX + (80f * uiScale), cardMax.X - padX - rightClusterW);
+        var maxTagsRightX = rightClusterX - (10f * uiScale);
+
+        // Fit as many clickable Tag Bubbles as fit in [cardMin.X + padX .. maxTagsRightX]
+        var tagCursorX = cardMin.X + padX;
+        var tags = venue.Tags;
+        var overflowReservation = (32f * uiScale);
+        var drawnTagCount = 0;
+
+        for (var t = 0; t < tags.Count; t++)
+        {
+            var tag = tags[t];
+            var bubbleW = MeasureTagBubbleWidth(tag, uiScale);
+            var isLast = t == tags.Count - 1;
+            var limitX = isLast ? maxTagsRightX : (maxTagsRightX - overflowReservation);
+
+            if (tagCursorX + bubbleW > limitX && drawnTagCount > 0)
+                break;
+            if (tagCursorX + bubbleW > maxTagsRightX)
+                break;
+
+            ImGui.SetCursorScreenPos(new Vector2(tagCursorX, line2Y));
+            if (DrawInteractiveTagBubble(tag, $"row_{rowIndex}_t_{t}", uiScale, ref buttonOrTagHovered))
+                buttonOrTagClicked = true;
+
+            tagCursorX += bubbleW + (4f * uiScale);
+            drawnTagCount++;
+        }
+
+        if (drawnTagCount < tags.Count)
+        {
+            var rem = tags.Count - drawnTagCount;
+            var moreText = $"+{rem}";
+            var morePos = new Vector2(tagCursorX + (2f * uiScale), line2Y + (2f * uiScale));
+            drawList.AddText(morePos, ImGui.GetColorU32(new Vector4(0.62f, 0.66f, 0.74f, 0.95f)), moreText);
+            var moreW = ImGui.CalcTextSize(moreText).X + (6f * uiScale);
+            if (cardHovered && !buttonOrTagHovered &&
+                mousePos.X >= tagCursorX && mousePos.X <= tagCursorX + moreW &&
+                mousePos.Y >= line2Y && mousePos.Y <= line2Y + (20f * uiScale))
+            {
+                ImGui.SetTooltip(string.Join(" · ", tags));
+            }
+        }
+
+        // Far Right: Globe button + Clickable Location button (Left-click = Travel, Right-click = Menu)
+        var actionX = rightClusterX;
+        if (hasWeb)
+        {
+            ImGui.SetCursorScreenPos(new Vector2(actionX, line2Y - (1f * uiScale)));
+            ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 10f);
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.18f, 0.28f, 0.42f, 0.92f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.24f, 0.38f, 0.58f, 1f));
+            if (DrawIconButton(FontAwesomeIcon.Globe, $"##globe_{rowIndex}", new Vector2(globeBtnW, 21f * uiScale)))
+            {
+                buttonOrTagClicked = true;
+                OpenUrlSafe(venue.Urls[0]);
+            }
+            ImGui.PopStyleColor(2);
+            ImGui.PopStyleVar();
+
+            if (ImGui.IsItemHovered())
+            {
+                buttonOrTagHovered = true;
+                var extraHint = venue.Urls.Count > 1 ? $"\nRight-click for all {venue.Urls.Count} links" : string.Empty;
+                ImGui.SetTooltip($"{venue.Urls[0]}{extraHint}");
+            }
+            if (venue.Urls.Count > 1 && ImGui.IsItemClicked(ImGuiMouseButton.Right))
+            {
+                buttonOrTagClicked = true;
+                ImGui.OpenPopup($"##GlobeLinksPopup_{rowIndex}");
+            }
+
+            if (ImGui.BeginPopup($"##GlobeLinksPopup_{rowIndex}"))
+            {
+                buttonOrTagHovered = true;
+                for (var u = 0; u < venue.Urls.Count; u++)
+                {
+                    if (ImGui.MenuItem(EscapeImGuiLabel(venue.Urls[u])))
+                        OpenUrlSafe(venue.Urls[u]);
+                }
+                ImGui.EndPopup();
+            }
+
+            actionX += globeBtnW + (5f * uiScale);
+        }
+
+        ImGui.SetCursorScreenPos(new Vector2(actionX, line2Y - (1f * uiScale)));
+        DrawClickableLocationPill(venue, $"loc_{rowIndex}", locLabel, locBtnW, 21f * uiScale, ref buttonOrTagHovered, ref buttonOrTagClicked);
+
+        // Restore cursor after manual card placement
+        ImGui.SetCursorScreenPos(savedCursor);
+
+        // Clicking anywhere on the card EXCEPT a tag bubble or action button opens/toggles the bottom Detail Pane
+        if (cardHovered && !buttonOrTagHovered && !buttonOrTagClicked && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+        {
+            selectedVenueKey = isSelected ? null : venue.ConsolidationKey;
+            scrollToSelectedPending = !isSelected;
+        }
+        else if (cardHovered && !buttonOrTagHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+        {
+            ImGui.OpenPopup($"##LocCtx_loc_{rowIndex}");
+        }
+
+        ImGui.PopID();
+    }
+
+    private void DrawClickableLocationPill(
+        ConsolidatedVenue venue,
+        string popupSuffix,
+        string label,
+        float width,
+        float height,
+        ref bool interactiveHovered,
+        ref bool interactiveClicked)
     {
         var hasNavAddr = venue.Address is { IsNavigable: true };
         var homeRegion = filterOptions.PlayerHomeRegion;
@@ -1014,92 +1304,136 @@ public sealed class MainWindow : Window
         var isReachable = WorldCatalog.CanTravelBetweenRegions(homeRegion, targetRegion);
         var canTravel = hasNavAddr && isReachable;
 
-        ImGui.BeginDisabled(!canTravel);
-        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.16f, 0.52f, 0.32f, 0.92f));
-        if (ImGui.SmallButton("Go"))
+        var pillBg = canTravel
+            ? (venue.AddressFromWebsite
+                ? new Vector4(0.30f, 0.27f, 0.11f, 0.92f)
+                : new Vector4(0.13f, 0.34f, 0.30f, 0.92f))
+            : hasNavAddr
+                ? new Vector4(0.28f, 0.24f, 0.16f, 0.88f)
+                : new Vector4(0.17f, 0.18f, 0.22f, 0.78f);
+        var pillHover = canTravel
+            ? (venue.AddressFromWebsite
+                ? new Vector4(0.40f, 0.36f, 0.15f, 1.0f)
+                : new Vector4(0.17f, 0.46f, 0.38f, 1.0f))
+            : new Vector4(0.24f, 0.26f, 0.32f, 0.95f);
+        var textCol = canTravel
+            ? (venue.AddressFromWebsite
+                ? new Vector4(0.98f, 0.91f, 0.54f, 1f)
+                : new Vector4(0.66f, 0.96f, 0.88f, 1f))
+            : hasNavAddr
+                ? new Vector4(0.92f, 0.78f, 0.48f, 1f)
+                : new Vector4(0.55f, 0.58f, 0.64f, 1f);
+
+        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 10f);
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(8f * ImGuiHelpers.GlobalScale, 2f));
+        ImGui.PushStyleColor(ImGuiCol.Button, pillBg);
+        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, pillHover);
+        ImGui.PushStyleColor(ImGuiCol.ButtonActive, pillHover);
+        ImGui.PushStyleColor(ImGuiCol.Text, textCol);
+
+        if (ImGui.Button($"{EscapeImGuiLabel(label)}##btn_{popupSuffix}", new Vector2(width, height)))
         {
-            if (!config.ConfirmBeforeLifestreamTravel || ImGui.GetIO().KeyCtrl)
+            interactiveClicked = true;
+            if (canTravel)
+            {
+                if (!config.ConfirmBeforeLifestreamTravel || ImGui.GetIO().KeyCtrl)
+                    lifestream.TravelTo(venue.Address!);
+                else
+                    lifestream.NotifyCtrlClickRequired();
+            }
+            else if (hasNavAddr && !isReachable)
+            {
+                lifestream.CopyLocation(venue.Address!);
+            }
+        }
+
+        ImGui.PopStyleColor(4);
+        ImGui.PopStyleVar(2);
+
+        if (ImGui.IsItemHovered())
+        {
+            interactiveHovered = true;
+            if (hasNavAddr && !isReachable)
+                ImGui.SetTooltip($"Unreachable from {homeRegion} ({targetRegion}) — click to copy");
+            else if (canTravel && venue.AddressFromWebsite)
+                ImGui.SetTooltip("Location found on venue website (not listed in PF ad)");
+        }
+
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+        {
+            interactiveClicked = true;
+            ImGui.OpenPopup($"##LocCtx_{popupSuffix}");
+        }
+
+        if (ImGui.BeginPopup($"##LocCtx_{popupSuffix}"))
+        {
+            interactiveHovered = true;
+            ImGui.BeginDisabled(!canTravel);
+            if (ImGui.MenuItem($"Travel via Lifestream ({venue.Address?.ToLifestreamCommand() ?? "unavailable"})"))
                 lifestream.TravelTo(venue.Address!);
-            else
-                lifestream.NotifyCtrlClickRequired();
-        }
-        ImGui.PopStyleColor();
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled) && hasNavAddr)
-        {
-            if (!isReachable)
+            ImGui.EndDisabled();
+
+            ImGui.BeginDisabled(!hasNavAddr);
+            if (ImGui.MenuItem("Copy Address"))
+                lifestream.CopyLocation(venue.Address!);
+            ImGui.EndDisabled();
+
+            if (ImGui.MenuItem("Copy PF Listing Text"))
             {
-                ImGui.SetTooltip($"Unreachable from your Home World region ({homeRegion} -> {targetRegion})");
+                var copyRaw = ImGui.GetIO().KeyShift || config.ShowRawDescriptionToggle;
+                var textToCopy = copyRaw ? venue.PrimaryRawDescription : venue.PrimaryNormalizedDescription;
+                lifestream.CopyText(textToCopy, copyRaw ? "Copied raw PF listing to clipboard." : "Copied PF listing to clipboard.");
             }
-            else
+
+            var hasNativePf = !venue.IsWebOnly && venue.PrimaryListingId != 0;
+            ImGui.BeginDisabled(!hasNativePf);
+            if (ImGui.MenuItem("Open in Native Party Finder"))
+                scanner.TryOpenListingInNativePf(venue.PrimaryListingId);
+            ImGui.EndDisabled();
+
+            ImGui.Separator();
+            if (ImGui.MenuItem("Hide Venue Permanently"))
             {
-                var roomNote = venue.Address!.Room is > 0 ? $" (enter FC Room {venue.Address.Room} inside)" : string.Empty;
-                var hint = config.ConfirmBeforeLifestreamTravel ? "Ctrl+Click to travel: " : "Lifestream travel: ";
-                ImGui.SetTooltip($"{hint}{venue.Address.ToLifestreamCommand()}{roomNote}");
+                config.PermanentlyHiddenVenueKeys.Add(venue.ConsolidationKey);
+                filterOptions.HiddenVenueKeys.Add(venue.ConsolidationKey);
+                filterVersion++;
+                saveConfig();
+                if (string.Equals(selectedVenueKey, venue.ConsolidationKey, StringComparison.OrdinalIgnoreCase))
+                    selectedVenueKey = null;
             }
-        }
-        ImGui.EndDisabled();
 
-        ImGui.BeginDisabled(!hasNavAddr);
-        ImGui.SameLine(0, 4);
-        if (ImGui.SmallButton("Loc"))
-            lifestream.CopyLocation(venue.Address!);
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled) && hasNavAddr)
-        {
-            var locArgs = venue.Address!.ToLifestreamArguments();
-            var roomNote = venue.Address.Room is > 0 ? $" (enter FC Room {venue.Address.Room} inside)" : string.Empty;
-            ImGui.SetTooltip($"Copy /li-friendly location: {locArgs}{roomNote}");
-        }
-        ImGui.EndDisabled();
-
-        ImGui.SameLine(0, 4);
-        if (ImGui.SmallButton("Copy"))
-        {
-            var copyRaw = ImGui.GetIO().KeyShift || config.ShowRawDescriptionToggle;
-            var textToCopy = copyRaw ? venue.PrimaryRawDescription : venue.PrimaryNormalizedDescription;
-            lifestream.CopyText(textToCopy, copyRaw ? "Copied raw PF listing to clipboard." : "Copied PF listing to clipboard.");
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Copy full PF ad to share (Click: clean text | Shift+Click: raw FFXIV glyphs)");
-
-        ImGui.SameLine(0, 4);
-        if (ImGui.SmallButton("PF"))
-            scanner.TryOpenListingInNativePf(venue.PrimaryListingId);
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Open primary listing in native Party Finder");
-
-        if (venue.Urls.Count > 0)
-        {
-            ImGui.SameLine(0, 4);
-            if (ImGui.SmallButton("Web"))
-                OpenUrlSafe(venue.Urls[0]);
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip($"Open {venue.Urls[0]}");
+            ImGui.EndPopup();
         }
     }
 
     private void DrawVenueDetailPane(ConsolidatedVenue venue, float height)
     {
+        var uiScale = ImGuiHelpers.GlobalScale;
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.10f, 0.11f, 0.15f, 0.97f));
+        ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(0.28f, 0.34f, 0.46f, 0.78f));
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 8f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(10f * uiScale, 8f * uiScale));
+
         var visible = ImGui.BeginChild("VenueDetailPane", new Vector2(0, height), true);
         try
         {
             if (!visible)
                 return;
 
-            if (ImGui.SmallButton("Close##CloseDetail"))
-            {
-                selectedVenueKey = null;
-                return;
-            }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Close venue details (or click the selected row again)");
+            // Header Line: Venue Title + Location + Schedule + Raw Toggle + Hide + Top-Right 'X' Button
+            var closeBtnW = 26f * uiScale;
+            var headerStartPos = ImGui.GetCursorPos();
 
-            ImGui.SameLine();
-            ImGui.TextColored(new Vector4(1f, 0.92f, 0.60f, 1f), venue.DisplayName);
+            ImGui.TextColored(new Vector4(1f, 0.93f, 0.64f, 1f), venue.DisplayName);
 
             if (venue.Address is { } addr)
             {
                 ImGui.SameLine();
-                ImGui.TextColored(new Vector4(0.62f, 0.90f, 1.0f, 1f), $"— {addr.DisplayString}");
+                var dummyHover = false;
+                var dummyClick = false;
+                var locW = ImGui.CalcTextSize(addr.DisplayString).X + (18f * uiScale);
+                DrawClickableLocationPill(venue, "detail_hdr", addr.DisplayString, locW, 20f * uiScale, ref dummyHover, ref dummyClick);
+
                 if (!string.IsNullOrEmpty(addr.DataCenter))
                 {
                     ImGui.SameLine();
@@ -1134,7 +1468,7 @@ public sealed class MainWindow : Window
 
             ImGui.SameLine();
             var showRaw = config.ShowRawDescriptionToggle;
-            if (ImGui.Checkbox("Raw Text", ref showRaw))
+            if (ImGui.Checkbox("Raw", ref showRaw))
             {
                 config.ShowRawDescriptionToggle = showRaw;
                 saveConfig();
@@ -1150,88 +1484,844 @@ public sealed class MainWindow : Window
                 selectedVenueKey = null;
                 return;
             }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Permanently hide this venue (manage hidden venues in Settings)");
 
+            // Top-right 'X' close button
+            var rightCloseX = ImGui.GetWindowContentRegionMax().X - closeBtnW;
+            if (rightCloseX > ImGui.GetCursorPosX() + (8f * uiScale))
+            {
+                ImGui.SameLine();
+                ImGui.SetCursorPos(new Vector2(rightCloseX, headerStartPos.Y));
+            }
+            else
+            {
+                ImGui.SameLine();
+            }
+
+            ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 6f);
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.26f, 0.20f, 0.22f, 0.90f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.68f, 0.24f, 0.26f, 1f));
+            if (DrawIconButton(FontAwesomeIcon.Times, "##CloseDetailX", new Vector2(closeBtnW, 22f * uiScale)))
+            {
+                ImGui.PopStyleColor(2);
+                ImGui.PopStyleVar();
+                selectedVenueKey = null;
+                return;
+            }
+            ImGui.PopStyleColor(2);
+            ImGui.PopStyleVar();
+
+            ImGui.Separator();
+
+            // 1. Centered, Larger Venue Banner (click -> opens in-plugin Lightbox zoom, NOT browser!)
+            if (!string.IsNullOrWhiteSpace(venue.WebBannerUrl))
+            {
+                if (bannerCache.TryGetTexture(venue.WebBannerUrl, out var bannerTex, out var bannerLoading) && bannerTex is not null)
+                {
+                    var availW = ImGui.GetContentRegionAvail().X;
+                    var maxW = Math.Min(540f * uiScale, Math.Max(180f * uiScale, availW - (20f * uiScale)));
+                    var maxH = 185f * uiScale;
+                    var texW = Math.Max(1f, bannerTex.Width);
+                    var texH = Math.Max(1f, bannerTex.Height);
+                    var scale = Math.Min(maxW / texW, maxH / texH);
+                    var drawSize = new Vector2(MathF.Round(texW * scale), MathF.Round(texH * scale));
+
+                    var centerX = ImGui.GetCursorPosX() + Math.Max(0f, (availW - drawSize.X) * 0.5f);
+                    ImGui.SetCursorPosX(centerX);
+
+                    var imgMin = ImGui.GetCursorScreenPos();
+                    ImGui.Image(bannerTex.Handle, drawSize);
+                    var imgMax = imgMin + drawSize;
+                    var hoveredImg = ImGui.IsItemHovered();
+                    ImGui.GetWindowDrawList().AddRect(
+                        imgMin,
+                        imgMax,
+                        ImGui.GetColorU32(hoveredImg
+                            ? new Vector4(0.48f, 0.78f, 1.0f, 0.95f)
+                            : new Vector4(0.30f, 0.34f, 0.44f, 0.75f)),
+                        4f,
+                        0,
+                        hoveredImg ? 1.5f : 1f);
+
+                    if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
+                    {
+                        activeLightboxUrl = venue.WebBannerUrl;
+                        activeLightboxTitle = venue.DisplayName;
+                        lightboxOpenedFrame = ImGui.GetFrameCount();
+                    }
+                }
+                else if (bannerLoading)
+                {
+                    ImGui.TextDisabled("Loading venue banner...");
+                }
+            }
+
+            // 2. Clickable Tag Bubbles directly BELOW the Venue Banner
+            if (venue.Tags.Count > 0)
+            {
+                ImGui.Spacing();
+                var tagAvailW = ImGui.GetContentRegionAvail().X;
+                var lineUsed = 0f;
+                for (var t = 0; t < venue.Tags.Count; t++)
+                {
+                    var tag = venue.Tags[t];
+                    var bw = MeasureTagBubbleWidth(tag, uiScale);
+                    if (t > 0 && lineUsed + bw + (5f * uiScale) <= tagAvailW)
+                    {
+                        ImGui.SameLine(0, 5f * uiScale);
+                        lineUsed += bw + (5f * uiScale);
+                    }
+                    else
+                    {
+                        lineUsed = bw;
+                    }
+
+                    var dummyHover = false;
+                    DrawInteractiveTagBubble(tag, $"detail_tag_{t}", uiScale, ref dummyHover);
+                }
+            }
+
+            ImGui.Spacing();
             ImGui.TextWrapped(config.ShowRawDescriptionToggle
                 ? venue.PrimaryRawDescription
-            : venue.PrimaryNormalizedDescription);
+                : venue.PrimaryNormalizedDescription);
 
-        if (venue.Address is { IsNavigable: true } navAddr)
-        {
-            var locArgs = navAddr.ToLifestreamArguments();
-            var roomNote = navAddr.Room is > 0 ? $" (enter FC Room {navAddr.Room} inside)" : string.Empty;
-            ImGui.TextDisabled($"Location: {locArgs}{roomNote}");
-        }
-
-        if (venue.Urls.Count > 0)
-        {
-            ImGui.TextDisabled("Links:");
-            for (var u = 0; u < venue.Urls.Count; u++)
+            if (venue.WebSources.Count > 0)
             {
-                var url = venue.Urls[u];
+                var srcLabel = string.Join(", ", venue.WebSources);
+                var ageText = FormatFreshnessAge(venue.WebLastModifiedUtc, detailNow);
+                var webKind = venue.IsWebOnly
+                    ? (venue.IsWebLiveConfirmed ? "Web-only (confirmed live today)" : "Web-only (recurring schedule / 24/7)")
+                    : "Web-enriched PF";
+                ImGui.TextColored(
+                    new Vector4(0.45f, 0.88f, 0.85f, 1f),
+                    $"Source: {srcLabel} — {webKind} (updated {ageText})");
+            }
+
+            var websiteScanning = false;
+            IReadOnlyList<VenueSyncShell> displayShells = venue.SyncShells;
+            if (config.EnableWebVenueDirectories && venue.Urls.Count > 0)
+            {
+                if (websiteSyncScraper.TryGetShells(venue.Urls, out var scrapedShells, out websiteScanning) && scrapedShells.Count > 0)
+                    displayShells = WebDirectoryParsers.MergeSyncShells(venue.SyncShells, scrapedShells);
+            }
+
+            for (var sIdx = 0; sIdx < displayShells.Count; sIdx++)
+            {
+                var shell = displayShells[sIdx];
+                ImGui.PushID($"sync_{sIdx}");
+                ImGui.TextColored(new Vector4(0.45f, 0.90f, 0.88f, 1f), shell.DisplayText);
                 ImGui.SameLine();
-                ImGui.PushID(u);
-                if (ImGui.SmallButton($"{EscapeImGuiLabel(url)}##urlbtn"))
-                    OpenUrlSafe(url);
-                ImGui.PopID();
-            }
-        }
-
-        ImGui.Spacing();
-        ImGui.TextUnformatted($"Consolidated Shouters ({venue.ShouterCount}):");
-        var uiScale = ImGuiHelpers.GlobalScale;
-        if (ImGui.BeginTable("ShoutersTable", 5, ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
-        {
-            ImGui.TableSetupColumn("Shouter", ImGuiTableColumnFlags.WidthFixed, 175f * uiScale);
-            ImGui.TableSetupColumn("World", ImGuiTableColumnFlags.WidthFixed, 100f * uiScale);
-            ImGui.TableSetupColumn("Ad Text", ImGuiTableColumnFlags.WidthStretch);
-            ImGui.TableSetupColumn("Ends", ImGuiTableColumnFlags.WidthFixed, 48f * uiScale);
-            ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthFixed, 86f * uiScale);
-            ImGui.TableHeadersRow();
-
-            for (var i = 0; i < venue.Shouters.Count; i++)
-            {
-                var s = venue.Shouters[i];
-                ImGui.PushID(i);
-                ImGui.TableNextRow();
-
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(s.Raw.CreatorName);
-
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(s.Raw.CurrentWorld);
-
-                ImGui.TableNextColumn();
-                ImGui.TextWrapped(s.NormalizedDescription);
-
-                ImGui.TableNextColumn();
-                DrawEndsInCell(s.Raw.GetEffectiveSecondsRemaining(detailNow));
-
-                ImGui.TableNextColumn();
-                if (ImGui.SmallButton("Copy"))
-                {
-                    var copyRaw = ImGui.GetIO().KeyShift || config.ShowRawDescriptionToggle;
-                    var textToCopy = copyRaw ? s.Raw.RawDescription : s.NormalizedDescription;
-                    lifestream.CopyText(textToCopy, copyRaw ? "Copied raw shouter PF to clipboard." : "Copied shouter PF to clipboard.");
-                }
+                if (ImGui.SmallButton("Copy ID##CopyWebSyncId"))
+                    lifestream.CopyText(shell.Code, $"Copied {shell.ClientLabel} ID: {shell.Code}");
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("Copy this shouter's PF ad (Shift+Click for raw glyphs)");
+                    ImGui.SetTooltip($"Copy {shell.ClientLabel} Syncshell ID '{shell.Code}'");
 
-                ImGui.SameLine(0, 4);
-                if (ImGui.SmallButton("PF"))
-                    scanner.TryOpenListingInNativePf(s.Raw.ListingId);
-
+                if (!string.IsNullOrWhiteSpace(shell.Password))
+                {
+                    ImGui.SameLine(0, 4);
+                    if (ImGui.SmallButton("Copy PW##CopyWebSyncPw"))
+                        lifestream.CopyText(shell.Password, $"Copied {shell.ClientLabel} password to clipboard.");
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip($"Copy {shell.ClientLabel} Syncshell password");
+                }
                 ImGui.PopID();
             }
 
-                ImGui.EndTable();
+            if (websiteScanning && displayShells.Count == 0)
+            {
+                ImGui.TextDisabled("Checking venue website for PlayerSync / Lightless syncshells...");
+            }
+            else if (config.EnableWebVenueDirectories &&
+                     displayShells.Count == 0 &&
+                     venue.Urls.Count > 0 &&
+                     websiteSyncScraper.TryGetManualScanCandidate(venue.Urls, out var manualScanUrl, out var manualScanHost, out var manualScanning, out var manualDone) &&
+                     !string.IsNullOrEmpty(manualScanUrl) &&
+                     !manualScanning &&
+                     !manualDone)
+            {
+                if (ImGui.SmallButton($"Scan {EscapeImGuiLabel(manualScanHost ?? "website")} for Syncshells##ManualScanSite"))
+                    websiteSyncScraper.RequestManualScan(manualScanUrl);
+            }
+
+            if (venue.Urls.Count > 0)
+            {
+                ImGui.TextDisabled("Links:");
+                for (var u = 0; u < venue.Urls.Count; u++)
+                {
+                    var url = venue.Urls[u];
+                    ImGui.SameLine();
+                    ImGui.PushID(u);
+                    if (ImGui.SmallButton($"{EscapeImGuiLabel(url)}##urlbtn"))
+                        OpenUrlSafe(url);
+                    ImGui.PopID();
+                }
+            }
+
+            // 3. Raw PF Shouters Table kept at the bottom
+            ImGui.Spacing();
+            if (venue.IsWebOnly)
+            {
+                ImGui.TextDisabled("No active in-game Party Finder shouters — listed via external web directory. Use 'Hide Venue' above to dismiss.");
+            }
+            else
+            {
+                ImGui.TextUnformatted($"Consolidated Shouters ({venue.ShouterCount}):");
+                if (ImGui.BeginTable("ShoutersTable", 5, ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
+                {
+                    ImGui.TableSetupColumn("Shouter", ImGuiTableColumnFlags.WidthFixed, 170f * uiScale);
+                    ImGui.TableSetupColumn("World", ImGuiTableColumnFlags.WidthFixed, 96f * uiScale);
+                    ImGui.TableSetupColumn("Ad Text", ImGuiTableColumnFlags.WidthStretch);
+                    ImGui.TableSetupColumn("Ends", ImGuiTableColumnFlags.WidthFixed, 46f * uiScale);
+                    ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthFixed, 86f * uiScale);
+                    ImGui.TableHeadersRow();
+
+                    for (var i = 0; i < venue.Shouters.Count; i++)
+                    {
+                        var s = venue.Shouters[i];
+                        ImGui.PushID(i);
+                        ImGui.TableNextRow();
+
+                        ImGui.TableNextColumn();
+                        ImGui.TextUnformatted(s.Raw.CreatorName);
+
+                        ImGui.TableNextColumn();
+                        ImGui.TextUnformatted(s.Raw.CurrentWorld);
+
+                        ImGui.TableNextColumn();
+                        ImGui.TextWrapped(s.NormalizedDescription);
+
+                        ImGui.TableNextColumn();
+                        DrawEndsInCell(s.Raw.GetEffectiveSecondsRemaining(detailNow));
+
+                        ImGui.TableNextColumn();
+                        if (ImGui.SmallButton("Copy"))
+                        {
+                            var copyRaw = ImGui.GetIO().KeyShift || config.ShowRawDescriptionToggle;
+                            var textToCopy = copyRaw ? s.Raw.RawDescription : s.NormalizedDescription;
+                            lifestream.CopyText(textToCopy, copyRaw ? "Copied raw shouter PF to clipboard." : "Copied shouter PF to clipboard.");
+                        }
+                        if (ImGui.IsItemHovered())
+                            ImGui.SetTooltip("Copy this shouter's PF ad (Shift+Click for raw glyphs)");
+
+                        ImGui.SameLine(0, 4);
+                        if (ImGui.SmallButton("PF"))
+                            scanner.TryOpenListingInNativePf(s.Raw.ListingId);
+
+                        ImGui.PopID();
+                    }
+
+                    ImGui.EndTable();
+                }
             }
         }
         finally
         {
             ImGui.EndChild();
+            ImGui.PopStyleVar(2);
+            ImGui.PopStyleColor(2);
         }
+    }
+
+    private void DrawInWindowSettingsOverlay(Vector2 areaMin, Vector2 areaMax)
+    {
+        var uiScale = ImGuiHelpers.GlobalScale;
+        var areaSize = areaMax - areaMin;
+        if (areaSize.X < 100f || areaSize.Y < 100f)
+            return;
+
+        if (ImGui.IsKeyPressed(ImGuiKey.Escape))
+        {
+            showSettingsOverlay = false;
+            return;
+        }
+
+        var subW = Math.Min(700f * uiScale, areaSize.X - (36f * uiScale));
+        var subH = Math.Min(540f * uiScale, areaSize.Y - (28f * uiScale));
+        var subLocalPos = new Vector2(
+            MathF.Round((areaSize.X - subW) * 0.5f),
+            MathF.Round((areaSize.Y - subH) * 0.5f));
+
+        ImGui.SetCursorScreenPos(areaMin);
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.02f, 0.03f, 0.05f, 0.76f));
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 6f);
+
+        var backdropVisible = ImGui.BeginChild(
+            "##InWindowSettingsBackdrop",
+            areaSize,
+            false,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+        try
+        {
+            if (backdropVisible)
+            {
+                // Full-area input catcher absorbs clicks/hover outside the Settings card so UI behind never reacts
+                ImGui.SetCursorPos(Vector2.Zero);
+                var backdropClicked = ImGui.InvisibleButton("##SettingsBackdropCatcher", areaSize);
+
+                // Soft outer shadow behind centered Settings card
+                var subMin = areaMin + subLocalPos;
+                var subMax = subMin + new Vector2(subW, subH);
+                ImGui.GetWindowDrawList().AddRectFilled(
+                    subMin - new Vector2(5f * uiScale, 5f * uiScale),
+                    subMax + new Vector2(5f * uiScale, 7f * uiScale),
+                    ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.52f)),
+                    12f);
+
+                ImGui.SetCursorPos(subLocalPos);
+                ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.11f, 0.125f, 0.165f, 0.99f));
+                ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(0.36f, 0.62f, 0.92f, 0.92f));
+                ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 10f);
+                ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(16f * uiScale, 14f * uiScale));
+
+                var visible = ImGui.BeginChild("##InWindowSettingsSubWindow", new Vector2(subW, subH), true);
+                try
+                {
+                    if (visible)
+                    {
+                        var closeW = 28f * uiScale;
+                        var hdrY = ImGui.GetCursorPosY();
+                        using (uiBuilder.IconFontFixedWidthHandle.Push())
+                        {
+                            ImGui.TextColored(new Vector4(0.45f, 0.76f, 1.0f, 1f), FontAwesomeIcon.Cog.ToIconString());
+                        }
+                        ImGui.SameLine(0, 8f * uiScale);
+                        ImGui.TextColored(new Vector4(0.95f, 0.97f, 1.0f, 1f), "Advanced Party Finder — Settings");
+
+                        ImGui.SameLine();
+                        ImGui.SetCursorPos(new Vector2(ImGui.GetWindowContentRegionMax().X - closeW, hdrY - (2f * uiScale)));
+                        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 6f);
+                        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.28f, 0.20f, 0.22f, 0.92f));
+                        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.72f, 0.24f, 0.26f, 1f));
+                        if (DrawIconButton(FontAwesomeIcon.Times, "##CloseSettingsOverlay", new Vector2(closeW, 24f * uiScale)))
+                            showSettingsOverlay = false;
+                        ImGui.PopStyleColor(2);
+                        ImGui.PopStyleVar();
+
+                        ImGui.Separator();
+                        ImGui.Spacing();
+                        settingsWindow.DrawEmbeddedContent();
+                    }
+                }
+                finally
+                {
+                    ImGui.EndChild();
+                    ImGui.PopStyleVar(2);
+                    ImGui.PopStyleColor(2);
+                }
+
+                if (backdropClicked &&
+                    ImGui.GetFrameCount() > settingsOpenedFrame &&
+                    !ImGui.IsPopupOpen("", ImGuiPopupFlags.AnyPopupId))
+                {
+                    showSettingsOverlay = false;
+                }
+            }
+        }
+        finally
+        {
+            ImGui.EndChild();
+            ImGui.PopStyleVar(2);
+            ImGui.PopStyleColor();
+        }
+    }
+
+    private void DrawInWindowBannerLightbox(Vector2 areaMin, Vector2 areaMax)
+    {
+        var url = activeLightboxUrl;
+        if (string.IsNullOrEmpty(url))
+            return;
+
+        if (ImGui.IsKeyPressed(ImGuiKey.Escape))
+        {
+            activeLightboxUrl = null;
+            return;
+        }
+
+        var uiScale = ImGuiHelpers.GlobalScale;
+        var areaSize = areaMax - areaMin;
+        if (areaSize.X < 100f || areaSize.Y < 100f)
+            return;
+
+        bannerCache.TryGetTexture(url, out var tex, out _);
+        var texW = Math.Max(1f, tex?.Width ?? 640);
+        var texH = Math.Max(1f, tex?.Height ?? 360);
+
+        var maxImgW = Math.Max(200f, areaSize.X - (72f * uiScale));
+        var maxImgH = Math.Max(140f, areaSize.Y - (96f * uiScale));
+        var scale = Math.Min(maxImgW / texW, maxImgH / texH);
+        var imgSize = new Vector2(MathF.Round(texW * scale), MathF.Round(texH * scale));
+
+        var cardW = Math.Max(imgSize.X + (28f * uiScale), 320f * uiScale);
+        var cardH = imgSize.Y + (56f * uiScale);
+        var cardLocalPos = new Vector2(
+            MathF.Round((areaSize.X - cardW) * 0.5f),
+            MathF.Round((areaSize.Y - cardH) * 0.5f));
+
+        ImGui.SetCursorScreenPos(areaMin);
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.02f, 0.03f, 0.05f, 0.84f));
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 6f);
+
+        var backdropVisible = ImGui.BeginChild(
+            "##InWindowLightboxBackdrop",
+            areaSize,
+            false,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+        try
+        {
+            if (backdropVisible)
+            {
+                // Full-area input catcher absorbs clicks/hover outside the banner card so UI behind never reacts
+                ImGui.SetCursorPos(Vector2.Zero);
+                var backdropClicked = ImGui.InvisibleButton("##LightboxBackdropCatcher", areaSize);
+
+                var cardMin = areaMin + cardLocalPos;
+                var cardMax = cardMin + new Vector2(cardW, cardH);
+                ImGui.GetWindowDrawList().AddRectFilled(
+                    cardMin - new Vector2(5f * uiScale, 5f * uiScale),
+                    cardMax + new Vector2(5f * uiScale, 7f * uiScale),
+                    ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.56f)),
+                    12f);
+
+                ImGui.SetCursorPos(cardLocalPos);
+                ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.09f, 0.10f, 0.14f, 0.99f));
+                ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(0.42f, 0.70f, 0.98f, 0.95f));
+                ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 10f);
+                ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(14f * uiScale, 10f * uiScale));
+
+                var visible = ImGui.BeginChild("##InWindowBannerLightbox", new Vector2(cardW, cardH), true, ImGuiWindowFlags.NoScrollbar);
+                try
+                {
+                    if (visible)
+                    {
+                        var closeW = 28f * uiScale;
+                        var hdrY = ImGui.GetCursorPosY();
+                        ImGui.TextColored(new Vector4(1f, 0.93f, 0.65f, 1f), activeLightboxTitle ?? "Venue Banner");
+
+                        var browserBtnText = "Open in Browser";
+                        var browserBtnW = ImGui.CalcTextSize(browserBtnText).X + (16f * uiScale);
+                        var rightEdge = ImGui.GetWindowContentRegionMax().X;
+                        ImGui.SameLine();
+                        ImGui.SetCursorPos(new Vector2(rightEdge - closeW - browserBtnW - (8f * uiScale), hdrY));
+                        if (ImGui.SmallButton(browserBtnText))
+                            OpenUrlSafe(url);
+
+                        ImGui.SameLine();
+                        ImGui.SetCursorPos(new Vector2(rightEdge - closeW, hdrY - (2f * uiScale)));
+                        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 6f);
+                        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.28f, 0.20f, 0.22f, 0.92f));
+                        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.72f, 0.24f, 0.26f, 1f));
+                        if (DrawIconButton(FontAwesomeIcon.Times, "##CloseLightboxX", new Vector2(closeW, 22f * uiScale)))
+                            activeLightboxUrl = null;
+                        ImGui.PopStyleColor(2);
+                        ImGui.PopStyleVar();
+
+                        ImGui.Spacing();
+                        if (tex is not null)
+                        {
+                            var availW = ImGui.GetContentRegionAvail().X;
+                            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0f, (availW - imgSize.X) * 0.5f));
+                            ImGui.Image(tex.Handle, imgSize);
+                        }
+                        else
+                        {
+                            ImGui.TextDisabled("Loading image...");
+                        }
+                    }
+                }
+                finally
+                {
+                    ImGui.EndChild();
+                    ImGui.PopStyleVar(2);
+                    ImGui.PopStyleColor(2);
+                }
+
+                if (backdropClicked && ImGui.GetFrameCount() > lightboxOpenedFrame)
+                    activeLightboxUrl = null;
+            }
+        }
+        finally
+        {
+            ImGui.EndChild();
+            ImGui.PopStyleVar(2);
+            ImGui.PopStyleColor();
+        }
+    }
+
+    private static void DrawPfHexagonFlagIcon(
+        ImDrawListPtr drawList,
+        Vector2 min,
+        float size,
+        bool hovered,
+        bool active,
+        float uiScale)
+    {
+        var center = new Vector2(min.X + (size * 0.5f), min.Y + (size * 0.5f));
+        var r = size * 0.47f;
+
+        // Pointy-top hexagon vertices matching FFXIV's Recruiting Party Members badge
+        Span<Vector2> hex = stackalloc Vector2[6];
+        for (var k = 0; k < 6; k++)
+        {
+            var angle = (-MathF.PI * 0.5f) + (k * MathF.PI / 3f);
+            hex[k] = new Vector2(center.X + (MathF.Cos(angle) * r), center.Y + (MathF.Sin(angle) * r));
+        }
+
+        var fillCol = ImGui.GetColorU32(active
+            ? new Vector4(0.13f, 0.44f, 0.29f, 1.0f)
+            : hovered
+                ? new Vector4(0.22f, 0.68f, 0.44f, 1.0f)
+                : new Vector4(0.16f, 0.54f, 0.35f, 0.96f));
+        var rimCol = ImGui.GetColorU32(hovered
+            ? new Vector4(1.0f, 0.94f, 0.74f, 1.0f)
+            : new Vector4(0.84f, 0.78f, 0.58f, 0.94f));
+        var sheenCol = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, hovered ? 0.16f : 0.10f));
+
+        // Fill hexagon using 6 radial triangles
+        for (var k = 0; k < 6; k++)
+            drawList.AddTriangleFilled(center, hex[k], hex[(k + 1) % 6], fillCol);
+
+        // Subtle upper-half highlight facet
+        drawList.AddTriangleFilled(hex[5], hex[0], hex[1], sheenCol);
+
+        // Metallic champagne-gold outer rim
+        var borderThickness = MathF.Max(1.15f, 1.3f * uiScale);
+        for (var k = 0; k < 6; k++)
+            drawList.AddLine(hex[k], hex[(k + 1) % 6], rimCol, borderThickness);
+
+        // Crisp white flagpole + right-pointing pennant flag inside the hexagon
+        var flagCol = ImGui.GetColorU32(new Vector4(0.97f, 0.99f, 0.98f, 1.0f));
+        var poleX = center.X - (r * 0.25f);
+        var poleTopY = center.Y - (r * 0.48f);
+        var poleBotY = center.Y + (r * 0.50f);
+        var poleThick = MathF.Max(1.3f, 1.45f * uiScale);
+
+        drawList.AddLine(new Vector2(poleX, poleTopY), new Vector2(poleX, poleBotY), flagCol, poleThick);
+        drawList.AddTriangleFilled(
+            new Vector2(poleX + (0.4f * uiScale), poleTopY),
+            new Vector2(center.X + (r * 0.48f), center.Y - (r * 0.19f)),
+            new Vector2(poleX + (0.4f * uiScale), center.Y + (r * 0.10f)),
+            flagCol);
+    }
+
+    private bool DrawLedToggleButton(string label, bool isOn)
+    {
+        var uiScale = ImGuiHelpers.GlobalScale;
+        var btnH = 25f * uiScale;
+        var btnW = Math.Max(40f, ImGui.GetContentRegionAvail().X);
+        var pMin = ImGui.GetCursorScreenPos();
+
+        var clicked = ImGui.InvisibleButton($"##led_toggle_{label}", new Vector2(btnW, btnH));
+        var hovered = ImGui.IsItemHovered();
+        var pMax = pMin + new Vector2(btnW, btnH);
+        var drawList = ImGui.GetWindowDrawList();
+
+        var bg = isOn
+            ? (hovered ? new Vector4(0.16f, 0.30f, 0.28f, 0.96f) : new Vector4(0.13f, 0.24f, 0.23f, 0.92f))
+            : (hovered ? new Vector4(0.20f, 0.22f, 0.28f, 0.92f) : new Vector4(0.15f, 0.16f, 0.21f, 0.85f));
+        var border = isOn
+            ? new Vector4(0.28f, 0.72f, 0.58f, 0.75f)
+            : new Vector4(0.26f, 0.28f, 0.35f, 0.55f);
+
+        drawList.AddRectFilled(pMin, pMax, ImGui.GetColorU32(bg), 6f);
+        drawList.AddRect(pMin, pMax, ImGui.GetColorU32(border), 6f);
+
+        // Indicator LED dot
+        var ledCenter = new Vector2(pMin.X + (12f * uiScale), (pMin.Y + pMax.Y) * 0.5f);
+        if (isOn)
+        {
+            drawList.AddCircleFilled(ledCenter, 6.2f * uiScale, ImGui.GetColorU32(new Vector4(0.22f, 0.95f, 0.62f, 0.28f)));
+            drawList.AddCircleFilled(ledCenter, 3.8f * uiScale, ImGui.GetColorU32(new Vector4(0.32f, 0.98f, 0.68f, 1.0f)));
+        }
+        else
+        {
+            drawList.AddCircleFilled(ledCenter, 3.8f * uiScale, ImGui.GetColorU32(new Vector4(0.08f, 0.09f, 0.11f, 1.0f)));
+            drawList.AddCircle(ledCenter, 3.8f * uiScale, ImGui.GetColorU32(new Vector4(0.38f, 0.41f, 0.48f, 0.85f)), 12, 1.2f);
+        }
+
+        var textCol = isOn
+            ? new Vector4(0.92f, 0.98f, 0.96f, 1f)
+            : new Vector4(0.74f, 0.77f, 0.83f, 1f);
+        var tSize = ImGui.CalcTextSize(label);
+        drawList.AddText(
+            new Vector2(pMin.X + (24f * uiScale), pMin.Y + ((btnH - tSize.Y) * 0.5f)),
+            ImGui.GetColorU32(textCol),
+            label);
+
+        return clicked;
+    }
+
+    private void DrawSidebarLedTagButton(string tag, int index)
+    {
+        var uiScale = ImGuiHelpers.GlobalScale;
+        var isReq = filterOptions.RequiredTags.Contains(tag);
+        var isExc = filterOptions.ExcludedTags.Contains(tag);
+        var baseCol = GetTagColor(tag);
+
+        var btnH = 23f * uiScale;
+        var btnW = Math.Max(40f, ImGui.GetContentRegionAvail().X);
+        var pMin = ImGui.GetCursorScreenPos();
+
+        var leftClicked = ImGui.InvisibleButton($"##sb_tag_{index}", new Vector2(btnW, btnH));
+        var rightClicked = ImGui.IsItemClicked(ImGuiMouseButton.Right);
+        var hovered = ImGui.IsItemHovered();
+        var pMax = pMin + new Vector2(btnW, btnH);
+        var drawList = ImGui.GetWindowDrawList();
+
+        Vector4 bg;
+        Vector4 border;
+        if (isReq)
+        {
+            bg = new Vector4(baseCol.X * 0.34f, baseCol.Y * 0.36f, baseCol.Z * 0.34f, hovered ? 0.98f : 0.90f);
+            border = new Vector4(baseCol.X, baseCol.Y, baseCol.Z, 0.92f);
+        }
+        else if (isExc)
+        {
+            bg = new Vector4(0.42f, 0.14f, 0.16f, hovered ? 0.96f : 0.86f);
+            border = new Vector4(0.92f, 0.34f, 0.36f, 0.88f);
+        }
+        else
+        {
+            bg = new Vector4(baseCol.X * 0.17f, baseCol.Y * 0.17f, baseCol.Z * 0.19f, hovered ? 0.88f : 0.68f);
+            border = new Vector4(baseCol.X * 0.55f, baseCol.Y * 0.55f, baseCol.Z * 0.60f, hovered ? 0.75f : 0.42f);
+        }
+
+        drawList.AddRectFilled(pMin, pMax, ImGui.GetColorU32(bg), 11f);
+        drawList.AddRect(pMin, pMax, ImGui.GetColorU32(border), 11f);
+
+        // Indicator LED
+        var ledCenter = new Vector2(pMin.X + (11f * uiScale), (pMin.Y + pMax.Y) * 0.5f);
+        if (isReq)
+        {
+            drawList.AddCircleFilled(ledCenter, 5.8f * uiScale, ImGui.GetColorU32(new Vector4(0.24f, 0.98f, 0.62f, 0.32f)));
+            drawList.AddCircleFilled(ledCenter, 3.6f * uiScale, ImGui.GetColorU32(new Vector4(0.35f, 1.0f, 0.68f, 1f)));
+        }
+        else if (isExc)
+        {
+            drawList.AddCircleFilled(ledCenter, 5.8f * uiScale, ImGui.GetColorU32(new Vector4(0.98f, 0.26f, 0.28f, 0.30f)));
+            drawList.AddCircleFilled(ledCenter, 3.6f * uiScale, ImGui.GetColorU32(new Vector4(1.0f, 0.36f, 0.38f, 1f)));
+        }
+        else
+        {
+            drawList.AddCircleFilled(ledCenter, 3.4f * uiScale, ImGui.GetColorU32(new Vector4(0.08f, 0.09f, 0.12f, 0.95f)));
+            drawList.AddCircle(ledCenter, 3.4f * uiScale, ImGui.GetColorU32(new Vector4(baseCol.X * 0.75f, baseCol.Y * 0.75f, baseCol.Z * 0.75f, 0.72f)), 12, 1.1f);
+        }
+
+        var displayLabel = isExc ? $"− {tag}" : tag;
+        var textCol = isExc
+            ? new Vector4(0.98f, 0.68f, 0.70f, 1f)
+            : isReq
+                ? new Vector4(1f, 1f, 1f, 1f)
+                : baseCol;
+        var tSize = ImGui.CalcTextSize(displayLabel);
+        drawList.AddText(
+            new Vector2(pMin.X + (22f * uiScale), pMin.Y + ((btnH - tSize.Y) * 0.5f)),
+            ImGui.GetColorU32(textCol),
+            displayLabel);
+
+        if (leftClicked)
+            ToggleTagFilter(tag, rightClick: false);
+        else if (rightClicked)
+            ToggleTagFilter(tag, rightClick: true);
+    }
+
+    private static float MeasureTagBubbleWidth(string tag, float uiScale) =>
+        ImGui.CalcTextSize(tag).X + (15f * uiScale);
+
+    private bool DrawInteractiveTagBubble(string tag, string idSuffix, float uiScale, ref bool anyHovered)
+    {
+        var isReq = filterOptions.RequiredTags.Contains(tag);
+        var isExc = filterOptions.ExcludedTags.Contains(tag);
+        var baseCol = GetTagColor(tag);
+
+        var bubbleW = MeasureTagBubbleWidth(tag, uiScale);
+        var bubbleH = 19f * uiScale;
+        var pMin = ImGui.GetCursorScreenPos();
+
+        var leftClicked = ImGui.InvisibleButton($"##tb_{idSuffix}", new Vector2(bubbleW, bubbleH));
+        var rightClicked = ImGui.IsItemClicked(ImGuiMouseButton.Right);
+        var hovered = ImGui.IsItemHovered();
+        if (hovered)
+            anyHovered = true;
+
+        var pMax = pMin + new Vector2(bubbleW, bubbleH);
+        var drawList = ImGui.GetWindowDrawList();
+
+        var bg = isReq
+            ? new Vector4(baseCol.X * 0.42f, baseCol.Y * 0.42f, baseCol.Z * 0.42f, 0.96f)
+            : isExc
+                ? new Vector4(0.50f, 0.16f, 0.18f, 0.94f)
+                : new Vector4(baseCol.X * 0.20f, baseCol.Y * 0.20f, baseCol.Z * 0.23f, hovered ? 0.94f : 0.78f);
+        var border = isReq
+            ? new Vector4(0.38f, 0.98f, 0.68f, 0.98f)
+            : isExc
+                ? new Vector4(0.96f, 0.36f, 0.38f, 0.95f)
+                : new Vector4(baseCol.X * 0.72f, baseCol.Y * 0.72f, baseCol.Z * 0.75f, hovered ? 0.92f : 0.55f);
+
+        drawList.AddRectFilled(pMin, pMax, ImGui.GetColorU32(bg), 9.5f * uiScale);
+        drawList.AddRect(pMin, pMax, ImGui.GetColorU32(border), 9.5f * uiScale, 0, isReq || isExc ? 1.4f : 1f);
+
+        var tSize = ImGui.CalcTextSize(tag);
+        var textCol = isReq ? new Vector4(1f, 1f, 1f, 1f) : baseCol;
+        drawList.AddText(
+            new Vector2(pMin.X + ((bubbleW - tSize.X) * 0.5f), pMin.Y + ((bubbleH - tSize.Y) * 0.5f) - (0.5f * uiScale)),
+            ImGui.GetColorU32(textCol),
+            tag);
+
+        if (leftClicked)
+        {
+            ToggleTagFilter(tag, rightClick: false);
+            return true;
+        }
+
+        if (rightClicked)
+        {
+            ToggleTagFilter(tag, rightClick: true);
+            return true;
+        }
+
+        return false;
+    }
+
+    private void ToggleTagFilter(string tag, bool rightClick)
+    {
+        if (!rightClick)
+        {
+            if (!filterOptions.RequiredTags.Remove(tag))
+            {
+                filterOptions.ExcludedTags.Remove(tag);
+                filterOptions.RequiredTags.Add(tag);
+            }
+        }
+        else
+        {
+            if (!filterOptions.ExcludedTags.Remove(tag))
+            {
+                filterOptions.RequiredTags.Remove(tag);
+                filterOptions.ExcludedTags.Add(tag);
+            }
+        }
+
+        filterVersion++;
+    }
+
+    private float DrawBoldTitleText(
+        ImDrawListPtr drawList,
+        Vector2 pos,
+        string title,
+        Vector4 color,
+        float maxWidth,
+        float uiScale)
+    {
+        var colU32 = ImGui.GetColorU32(color);
+        var boldShift = new Vector2(MathF.Max(0.65f, 0.7f * uiScale), 0f);
+
+        if (titleFont is { Available: true })
+        {
+            using (titleFont.Push())
+            {
+                var clipped = ClipSingleLineText(title, maxWidth);
+                var w = ImGui.CalcTextSize(clipped).X;
+                drawList.AddText(pos, colU32, clipped);
+                drawList.AddText(pos + boldShift, colU32, clipped);
+                return w + boldShift.X;
+            }
+        }
+        else
+        {
+            var clipped = ClipSingleLineText(title, maxWidth);
+            var w = ImGui.CalcTextSize(clipped).X;
+            drawList.AddText(pos, colU32, clipped);
+            drawList.AddText(pos + boldShift, colU32, clipped);
+            return w + boldShift.X;
+        }
+    }
+
+    private static string ClipSingleLineText(string text, float maxWidth)
+    {
+        if (string.IsNullOrEmpty(text) || maxWidth <= 8f)
+            return string.Empty;
+
+        if (ImGui.CalcTextSize(text).X <= maxWidth)
+            return text;
+
+        const string ellipsis = "…";
+        var targetW = maxWidth - ImGui.CalcTextSize(ellipsis).X;
+        if (targetW <= 4f)
+            return ellipsis;
+
+        var lo = 0;
+        var hi = text.Length;
+        while (lo < hi)
+        {
+            var mid = (lo + hi + 1) / 2;
+            if (ImGui.CalcTextSize(text[..mid]).X <= targetW)
+                lo = mid;
+            else
+                hi = mid - 1;
+        }
+
+        return lo <= 0 ? ellipsis : text[..lo].TrimEnd() + ellipsis;
+    }
+
+    private bool DrawIconButton(FontAwesomeIcon icon, string id, Vector2 size)
+    {
+        using (uiBuilder.IconFontFixedWidthHandle.Push())
+        {
+            return ImGui.Button($"{icon.ToIconString()}{id}", size);
+        }
+    }
+
+    private void DrawSortOption(string label, VenueSortMode mode)
+    {
+        if (ImGui.Selectable(label, filterOptions.SortMode == mode))
+        {
+            filterOptions.SortMode = mode;
+            filterVersion++;
+        }
+    }
+
+    private void DrawWebModeOption(string label, WebVenueDisplayMode mode)
+    {
+        if (ImGui.Selectable(label, config.WebVenueMode == mode))
+        {
+            config.WebVenueMode = mode;
+            saveConfig();
+            webDirectoryService.EnsureFresh();
+        }
+    }
+
+    private static string FormatDistrictDisplay(HousingDistrict hd) => hd switch
+    {
+        HousingDistrict.LavenderBeds => "Lavender Beds",
+        _ => hd.ToString(),
+    };
+
+    private static string FormatSourceColumnLabel(ConsolidatedVenue venue)
+    {
+        var hasV = false;
+        var hasP = false;
+        foreach (var src in venue.WebSources)
+        {
+            if (src.Contains("FFXIV Venues", StringComparison.OrdinalIgnoreCase))
+                hasV = true;
+            else if (src.Contains("Partake", StringComparison.OrdinalIgnoreCase))
+                hasP = true;
+        }
+
+        var parts = new List<string>(3);
+        if (!venue.IsWebOnly && venue.ShouterCount > 0)
+            parts.Add(venue.ShouterCount > 1 ? $"PF(x{venue.ShouterCount})" : "PF");
+        if (hasV)
+            parts.Add(venue.IsWebOnly && !venue.IsWebLiveConfirmed && !hasP ? "V?" : "V");
+        if (hasP)
+            parts.Add("P");
+
+        if (parts.Count == 0)
+            return venue.IsWebOnly ? (venue.IsWebLiveConfirmed ? "W" : "W?") : "PF";
+
+        return string.Join("/", parts);
     }
 
     private void RebuildRecentlyEndedVenues()
@@ -1296,29 +2386,9 @@ public sealed class MainWindow : Window
         recentlyEndedVenues = entries;
     }
 
-    private void DrawScheduleCell(VenueSchedule? schedule, DateTimeOffset nowUtc)
-    {
-        if (schedule is null)
-        {
-            ImGui.TextDisabled("--");
-            return;
-        }
-
-        var display = schedule.FormatForLocalDisplay(nowUtc, TimeZoneInfo.Local, config.Use24HourTime);
-        if (display.Status == ScheduleStatus.Unknown)
-        {
-            ImGui.TextDisabled("--");
-            return;
-        }
-
-        ImGui.TextColored(GetScheduleColor(display.Status), display.ShortText);
-        if (ImGui.IsItemHovered() && !string.IsNullOrEmpty(display.TooltipText))
-            ImGui.SetTooltip(display.TooltipText);
-    }
-
     private static Vector4 GetScheduleColor(ScheduleStatus status) => status switch
     {
-        ScheduleStatus.OpenNow => new Vector4(0.55f, 0.92f, 0.62f, 1f),
+        ScheduleStatus.OpenNow => new Vector4(0.50f, 0.94f, 0.64f, 1f),
         ScheduleStatus.TodayUpcoming => new Vector4(0.86f, 0.91f, 0.98f, 1f),
         ScheduleStatus.Future => new Vector4(0.84f, 0.78f, 0.96f, 1f),
         ScheduleStatus.Unzoned => new Vector4(0.88f, 0.84f, 0.68f, 1f),
@@ -1351,6 +2421,75 @@ public sealed class MainWindow : Window
             return $"{Math.Max(1, remainingSeconds)}s";
 
         return $"{(remainingSeconds + 30) / 60}m";
+    }
+
+    private static string FormatFreshnessAge(DateTimeOffset? lastModifiedUtc, DateTimeOffset nowUtc)
+    {
+        if (!lastModifiedUtc.HasValue)
+            return "unknown";
+
+        var age = nowUtc - lastModifiedUtc.Value;
+        if (age.TotalMinutes < 60)
+            return $"{Math.Max(1, (int)age.TotalMinutes)}m ago";
+        if (age.TotalHours < 48)
+            return $"{(int)age.TotalHours}h ago";
+        if (age.TotalDays < 60)
+            return $"{(int)age.TotalDays}d ago";
+        return $"{(int)(age.TotalDays / 30)}mo ago";
+    }
+
+    private void DrawVerticalSplitter(
+        string id,
+        float currentUnscaledWidth,
+        float defaultUnscaledWidth,
+        float minUnscaled,
+        float maxUnscaled,
+        float height,
+        float uiScale,
+        Action<float> applyUnscaledWidth)
+    {
+        const ImGuiMouseCursor horizontalResizeCursor = (ImGuiMouseCursor)4; // ImGuiMouseCursor_ResizeEW
+        var barWidth = Math.Max(6f, 7f * uiScale);
+
+        ImGui.InvisibleButton(id, new Vector2(barWidth, Math.Max(1f, height)));
+        var hovered = ImGui.IsItemHovered();
+        var active = ImGui.IsItemActive();
+
+        if (hovered || active)
+            ImGui.SetMouseCursor(horizontalResizeCursor);
+
+        if (hovered && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
+        {
+            applyUnscaledWidth(defaultUnscaledWidth);
+            saveConfig();
+        }
+        else if (active)
+        {
+            var dx = ImGui.GetIO().MouseDelta.X;
+            if (MathF.Abs(dx) > 0.01f)
+            {
+                var next = Math.Clamp(currentUnscaledWidth + (dx / Math.Max(0.5f, uiScale)), minUnscaled, maxUnscaled);
+                applyUnscaledWidth(next);
+            }
+        }
+
+        if (ImGui.IsItemDeactivated())
+            saveConfig();
+
+        var min = ImGui.GetItemRectMin();
+        var max = ImGui.GetItemRectMax();
+        var centerX = (min.X + max.X) * 0.5f;
+        var midY = (min.Y + max.Y) * 0.5f;
+        var halfGrip = 18f * uiScale;
+        var gripColor = active || hovered
+            ? ImGui.GetColorU32(new Vector4(0.50f, 0.80f, 1.0f, 0.95f))
+            : ImGui.GetColorU32(new Vector4(0.45f, 0.48f, 0.56f, 0.45f));
+
+        ImGui.GetWindowDrawList().AddLine(
+            new Vector2(centerX, midY - halfGrip),
+            new Vector2(centerX, midY + halfGrip),
+            gripColor,
+            2.2f * uiScale);
     }
 
     private void DrawHorizontalSplitter(
@@ -1417,9 +2556,6 @@ public sealed class MainWindow : Window
         if (ImGui.SmallButton($"{arrow} Recently Ended ({recentlyEndedVenues.Count}) — last 15m###RecentlyEndedToggle"))
             showRecentlyEnded = !showRecentlyEnded;
 
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Venues whose PF listings expired or disappeared within the last 15 minutes (drag top border to resize, double-click border to reset).");
-
         if (!showRecentlyEnded)
             return;
 
@@ -1431,7 +2567,7 @@ public sealed class MainWindow : Window
             | ImGuiTableFlags.Resizable
             | ImGuiTableFlags.SizingStretchProp;
 
-        if (!ImGui.BeginTable("RecentlyEndedTable", 4, endedFlags, new Vector2(0, paneHeight)))
+        if (!ImGui.BeginTable("RecentlyEndedTable", 3, endedFlags, new Vector2(0, paneHeight)))
             return;
 
         try
@@ -1441,7 +2577,6 @@ public sealed class MainWindow : Window
             ImGui.TableSetupColumn("Venue", ImGuiTableColumnFlags.WidthStretch, 2.2f);
             ImGui.TableSetupColumn("Ended", ImGuiTableColumnFlags.WidthFixed, 74f * uiScale);
             ImGui.TableSetupColumn("Location", ImGuiTableColumnFlags.WidthStretch, 1.5f);
-            ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, 188f * uiScale);
             ImGui.TableHeadersRow();
 
             for (var i = 0; i < recentlyEndedVenues.Count; i++)
@@ -1455,27 +2590,17 @@ public sealed class MainWindow : Window
                 ImGui.TableNextRow();
 
                 ImGui.TableNextColumn();
-                ImGui.TextColored(new Vector4(0.82f, 0.82f, 0.86f, 1f), venue.DisplayName);
-                if (ImGui.IsItemHovered())
-                {
-                    ImGui.BeginTooltip();
-                    ImGui.PushTextWrapPos(440f * uiScale);
-                    ImGui.TextUnformatted(venue.PrimaryNormalizedDescription);
-                    ImGui.PopTextWrapPos();
-                    ImGui.EndTooltip();
-                }
+                ImGui.TextColored(new Vector4(0.84f, 0.85f, 0.90f, 1f), venue.DisplayName);
 
                 ImGui.TableNextColumn();
                 ImGui.TextDisabled(agoText);
 
                 ImGui.TableNextColumn();
-                if (venue.Address is { } addr)
-                    ImGui.TextColored(new Vector4(0.56f, 0.80f, 0.90f, 1f), addr.DisplayString);
-                else
-                    ImGui.TextDisabled("No address parsed");
-
-                ImGui.TableNextColumn();
-                DrawEndedRowActions(venue);
+                var dummyHover = false;
+                var dummyClick = false;
+                var locLabel = venue.Address?.DisplayString ?? "No Location";
+                var locW = ImGui.CalcTextSize(locLabel).X + (18f * uiScale);
+                DrawClickableLocationPill(venue, $"ended_{i}", locLabel, locW, 20f * uiScale, ref dummyHover, ref dummyClick);
 
                 ImGui.PopID();
             }
@@ -1483,65 +2608,6 @@ public sealed class MainWindow : Window
         finally
         {
             ImGui.EndTable();
-        }
-    }
-
-    private void DrawEndedRowActions(ConsolidatedVenue venue)
-    {
-        var hasNavAddr = venue.Address is { IsNavigable: true };
-        var homeRegion = filterOptions.PlayerHomeRegion;
-        var targetRegion = venue.PrimaryRegion;
-        var isReachable = WorldCatalog.CanTravelBetweenRegions(homeRegion, targetRegion);
-        var canTravel = hasNavAddr && isReachable;
-
-        ImGui.BeginDisabled(!canTravel);
-        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.16f, 0.52f, 0.32f, 0.85f));
-        if (ImGui.SmallButton("Go"))
-        {
-            if (!config.ConfirmBeforeLifestreamTravel || ImGui.GetIO().KeyCtrl)
-                lifestream.TravelTo(venue.Address!);
-            else
-                lifestream.NotifyCtrlClickRequired();
-        }
-        ImGui.PopStyleColor();
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled) && hasNavAddr)
-        {
-            var roomNote = venue.Address!.Room is > 0 ? $" (enter FC Room {venue.Address.Room} inside)" : string.Empty;
-            ImGui.SetTooltip(!isReachable
-                ? $"Unreachable from your Home World region ({homeRegion} -> {targetRegion})"
-                : $"Lifestream travel: {venue.Address.ToLifestreamCommand()}{roomNote}");
-        }
-        ImGui.EndDisabled();
-
-        ImGui.BeginDisabled(!hasNavAddr);
-        ImGui.SameLine(0, 4);
-        if (ImGui.SmallButton("Loc"))
-            lifestream.CopyLocation(venue.Address!);
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled) && hasNavAddr)
-        {
-            var locArgs = venue.Address!.ToLifestreamArguments();
-            var roomNote = venue.Address.Room is > 0 ? $" (enter FC Room {venue.Address.Room} inside)" : string.Empty;
-            ImGui.SetTooltip($"Copy /li-friendly location: {locArgs}{roomNote}");
-        }
-        ImGui.EndDisabled();
-
-        ImGui.SameLine(0, 4);
-        if (ImGui.SmallButton("Copy"))
-        {
-            var copyRaw = ImGui.GetIO().KeyShift || config.ShowRawDescriptionToggle;
-            var textToCopy = copyRaw ? venue.PrimaryRawDescription : venue.PrimaryNormalizedDescription;
-            lifestream.CopyText(textToCopy, copyRaw ? "Copied raw PF listing to clipboard." : "Copied PF listing to clipboard.");
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Copy full PF ad to share (Click: clean text | Shift+Click: raw FFXIV glyphs)");
-
-        if (venue.Urls.Count > 0)
-        {
-            ImGui.SameLine(0, 4);
-            if (ImGui.SmallButton("Web"))
-                OpenUrlSafe(venue.Urls[0]);
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip($"Open {venue.Urls[0]}");
         }
     }
 
@@ -1563,14 +2629,18 @@ public sealed class MainWindow : Window
 
     private static Vector4 GetTagColor(string tag) => tag.ToLowerInvariant() switch
     {
-        "18+" or "21+" or "nsfw" or "erp" or "brothel" => new Vector4(0.95f, 0.48f, 0.56f, 1f),
-        "sfw" => new Vector4(0.55f, 0.92f, 0.65f, 1f),
-        "gamba" or "casino" or "giveaways" => new Vector4(1.0f, 0.84f, 0.36f, 1f),
-        "dj" or "music" => new Vector4(0.66f, 0.78f, 1.0f, 1f),
-        "rp" or "gpose" => new Vector4(0.84f, 0.66f, 1.0f, 1f),
-        "lgbtq+" => new Vector4(1.0f, 0.70f, 0.88f, 1f),
+        "18+" or "21+" or "nsfw" or "erp" or "brothel" or "pillow" => new Vector4(0.96f, 0.48f, 0.58f, 1f),
+        "sfw" => new Vector4(0.52f, 0.93f, 0.66f, 1f),
+        "gamba" or "casino" or "giveaways" or "deathroll" or "blackjack" or "bingo" or "roulette" or "texas hold'em" => new Vector4(1.0f, 0.84f, 0.36f, 1f),
+        "dj" or "music" or "open stage" or "dancers" => new Vector4(0.62f, 0.78f, 1.0f, 1f),
+        "rp" or "rp heavy" or "ic rp" or "gpose" or "tarot" => new Vector4(0.84f, 0.66f, 1.0f, 1f),
+        "lgbtq+" => new Vector4(1.0f, 0.68f, 0.88f, 1f),
+        "psync" => new Vector4(0.36f, 0.92f, 1.0f, 1f),
+        "ll" => new Vector4(0.68f, 0.72f, 1.0f, 1f),
+        "snow" => new Vector4(0.76f, 0.94f, 1.0f, 1f),
         "sync" or "syncshell" => new Vector4(0.45f, 0.90f, 0.88f, 1f),
-        _ => new Vector4(0.78f, 0.86f, 0.90f, 1f),
+        "hiring" => new Vector4(0.96f, 0.70f, 0.44f, 1f),
+        _ => new Vector4(0.76f, 0.84f, 0.90f, 1f),
     };
 
     private void OpenUrlSafe(string url)
@@ -1587,7 +2657,6 @@ public sealed class MainWindow : Window
             uri.IsUnc ||
             !string.IsNullOrEmpty(uri.UserInfo))
         {
-            // Never copy rejected/spoofed URLs to the clipboard
             return;
         }
 

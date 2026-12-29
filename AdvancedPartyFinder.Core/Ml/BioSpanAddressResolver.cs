@@ -20,6 +20,7 @@ public static class BioSpanAddressResolver
         "aether", "aeth", "primal", "prim", "pri", "crystal", "crys", "cry",
         "dynamis", "dyn", "dyna", "chaos", "light", "materia",
         "elemental", "elem", "gaia", "mana", "meteor", "oce", "na", "eu", "jp",
+        "エレ", "エレメンタル", "ガイア", "マナ", "メテオ",
     };
 
     public static VenueAddress? Resolve(
@@ -178,37 +179,51 @@ public static class BioSpanAddressResolver
 
     private static HousingDistrict ParseDistrict(string raw)
     {
-        var cleaned = Regex.Replace(raw.Trim().ToLowerInvariant(), @"[^a-z]+", " ").Trim();
+        var rawTrim = raw.Trim();
+        if (rawTrim.Contains("ミスト") || rawTrim.Contains("トップマスト"))
+            return HousingDistrict.Mist;
+        if (rawTrim.Contains("ラベ") || rawTrim.Contains("リリーヒルズ"))
+            return HousingDistrict.LavenderBeds;
+        if (rawTrim.Contains("ゴブ") || rawTrim.Contains("ナナモ"))
+            return HousingDistrict.Goblet;
+        if (rawTrim.Contains("シロガネ") || rawTrim.Contains("紅梅御殿"))
+            return HousingDistrict.Shirogane;
+        if (rawTrim.Contains("エンピ") || rawTrim.Contains("イングルサイド"))
+            return HousingDistrict.Empyreum;
+
+        var cleaned = Regex.Replace(rawTrim.ToLowerInvariant(), @"[^a-z\u00C0-\u017F]+", " ").Trim();
         if (string.IsNullOrEmpty(cleaned))
             return HousingDistrict.Unknown;
 
         if (cleaned.StartsWith("the ", StringComparison.Ordinal))
             cleaned = cleaned[4..].Trim();
+        if (cleaned.StartsWith("la ", StringComparison.Ordinal))
+            cleaned = cleaned[3..].Trim();
 
-        if (cleaned is "mist" or "mists" or "the mist")
+        if (cleaned is "mist" or "mists" or "the mist" or "brumee" or "brumée" or "nebeldorf" or "dorf des nebels")
             return HousingDistrict.Mist;
 
-        if (cleaned is "lb" or "lbs" or "lbed" or "lbeds" or "lav" or "lavs" or "lavbed" or "lavbeds" or "lavebeds" or "lave beds" or "lav bed" or "lav beds" or "lavender" or "lavender bed" or "lavender beds")
+        if (cleaned is "lb" or "lbs" or "lbed" or "lbeds" or "lav" or "lavs" or "lavbed" or "lavbeds" or "lavebeds" or "lave beds" or "lav bed" or "lav beds" or "lavender" or "lavender bed" or "lavender beds" or "lavandiere" or "lavandière" or "lavendelbeete")
             return HousingDistrict.LavenderBeds;
 
-        if (cleaned is "gob" or "gobs" or "gobby" or "goblet" or "goblets" or "uldah" or "ul dah")
+        if (cleaned is "gob" or "gobs" or "gobby" or "goblet" or "goblets" or "uldah" or "ul dah" or "coupe" or "kelchkuppe")
             return HousingDistrict.Goblet;
 
         if (cleaned is "shiro" or "shirogane" or "shrio" or "shrioagne")
             return HousingDistrict.Shirogane;
 
-        if (cleaned is "emp" or "empy" or "empyreum" or "emperyeum" or "empyrium" or "empyrean" or "ishgard")
+        if (cleaned is "emp" or "empy" or "empyreum" or "emperyeum" or "empyrium" or "empyrean" or "ishgard" or "empyree" or "empyrée")
             return HousingDistrict.Empyreum;
 
         if (cleaned.StartsWith("lav", StringComparison.Ordinal))
             return HousingDistrict.LavenderBeds;
-        if (cleaned.StartsWith("gob", StringComparison.Ordinal))
+        if (cleaned.StartsWith("gob", StringComparison.Ordinal) || cleaned.StartsWith("kelch", StringComparison.Ordinal))
             return HousingDistrict.Goblet;
         if (cleaned.StartsWith("shir", StringComparison.Ordinal))
             return HousingDistrict.Shirogane;
         if (cleaned.StartsWith("emp", StringComparison.Ordinal))
             return HousingDistrict.Empyreum;
-        if (cleaned.StartsWith("mist", StringComparison.Ordinal))
+        if (cleaned.StartsWith("mist", StringComparison.Ordinal) || cleaned.StartsWith("brum", StringComparison.Ordinal) || cleaned.StartsWith("nebel", StringComparison.Ordinal))
             return HousingDistrict.Mist;
 
         return HousingDistrict.Unknown;

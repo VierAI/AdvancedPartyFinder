@@ -43,44 +43,48 @@ public static class KeywordTagger
     private static readonly BuiltInRule[] BuiltInRules =
     [
         // Ratings & Atmosphere
-        Rule("18+", TagCategory.Rating, "18+ mature venue", @"(?<![0-9])18\s*\+|\+\s*18(?![0-9])"),
-        Rule("21+", TagCategory.Rating, "21+ mature venue", @"(?<![0-9])21\s*\+|\+\s*21(?![0-9])"),
+        Rule("18+", TagCategory.Rating, "18+ mature venue", @"(?<![0-9])18\s*\+|\+\s*18(?![0-9])|\bab\s*18\b"),
+        Rule("21+", TagCategory.Rating, "21+ mature venue", @"(?<![0-9])21\s*\+|\+\s*21(?![0-9])|\bab\s*21\b"),
         Rule("NSFW", TagCategory.Rating, "NSFW content", @"(?<![a-z])n[^a-z0-9\s]?sfw(?![a-z])|\(n\)sfw|\[n\]sfw|\bdegen\b"),
         Rule("SFW", TagCategory.Rating, "SFW venue", @"(?<![a-z])sfw(?![a-z])"),
         Rule("RP", TagCategory.Activity, "Roleplay friendly", @"(?<![a-z0-9])rp(?![a-z])|\broleplay(?:ing)?\b"),
         Rule("ERP", TagCategory.Rating, "ERP friendly", @"\berp\b"),
         Rule("LGBTQ+", TagCategory.Community, "LGBTQ+ friendly", @"\blgbt(?:q(?:ia)?\+?)?\b|\blgbq\+?\b|\bqueer\b"),
-        Rule("AFK", TagCategory.Activity, "AFK friendly", @"\bafk\b"),
-        Rule("24/7", TagCategory.Community, "Open 24/7", @"\b24\s*/\s*7\b"),
+        Rule("AFK", TagCategory.Activity, "AFK friendly", @"\bafk\b|放置"),
+        Rule("24/7", TagCategory.Community, "Open 24/7", @"\b24\s*/\s*7\b|24時間"),
 
         // Gambling & Prizes
         Rule("Gamba", TagCategory.Gambling, "Gambling / casino games",
-            @"\bgamba\b|\bgambl(?:e|ing)\b|\bcasino\b|\bdeath\s*roll(?:s|ing)?\b|\bdrts?\b|\bbingo\b|\b\d+\s*[mk]?\s*dr\b|\bdr\b|\bbj\b|\bblack\s*jack\b|\b50\s*/\s*50\b|\bhi(?:gh)?\s*/\s*lo(?:w)?\b|\broulette\b|\bslots?\b|\bpoker\b|\bdice\b|\bgil\s*games?\b"),
+            @"\bgamba\b|\bgambl(?:e|ing)\b|\bcasino\b|\bdeath\s*roll(?:s|ing)?\b|\bdrts?\b|\bbingo\b|\b\d+\s*[mk]?\s*dr\b|\bdr\b|\bbj\b|\bblack\s*jack\b|\b50\s*/\s*50\b|\bhi(?:gh)?\s*/\s*lo(?:w)?\b|\broulette\b|\bslots?\b|\bpoker\b|\bdice\b|\bgil\s*games?\b|ダイス|チンチロ|カジノ"),
         Rule("Giveaways", TagCategory.Gambling, "Giveaways, raffles, or prizes",
-            @"\bgive\s*aways?\b|\braffles?\b|\bprizes?|\bcontest\b|\bgil\s*drop\b"),
+            @"\bgive\s*aways?\b|\braffles?\b|\bprizes?|\bcontest\b|\bgil\s*drop\b|\bconcours\b|\btirage\b|\bgewinnspiel\b"),
 
         // Music & Performance
         Rule("DJ", TagCategory.Music, "Live DJ / Twitch stream",
             @"(?<![a-z])dj(?:'?s)?\b|\blive\s*dj\b|\btwitch\b|\bmixcloud\b"),
         Rule("Music", TagCategory.Music, "Music, bards, or concerts",
-            @"\bmusic\b|\bbards?\b|\bband\b|\bconcert\b|\blive\s*sets?\b|♪|♫", checkRaw: true),
+            @"\bmusic\b|\bmusique\b|\bmusik\b|\bbards?\b|\bbardes?\b|\bband\b|\bconcert\b|\bkonzert\b|\blive\s*sets?\b|♪|♫|演奏", checkRaw: true),
         Rule("Open Stage", TagCategory.Activity, "Open stage / dancers / performers",
             @"\bopen\s*stage\b|\bstripper(?:s)?\b|\bdancer(?:s)?\b|\bperformer(?:s)?\b"),
 
         // Syncshell / Mod-Sync Friendly
         Rule("Sync", TagCategory.Community, "Syncshell / Wi-Fi / mod-sync friendly", SyncFriendlyPattern),
+        Rule("PSync", TagCategory.Community, "PlayerSync syncshell supported", PlayerSyncPattern),
+        Rule("LL", TagCategory.Community, "Lightless syncshell supported", LightlessPattern),
+        Rule("Snow", TagCategory.Community, "Snowcloak syncshell supported", SnowcloakPattern),
 
         // Activities & Services
-        Rule("Gpose", TagCategory.Activity, "GPose / photography spots", @"\bgpose\b|\bphoto\s*booth\b"),
+        Rule("Gpose", TagCategory.Activity, "GPose / photography spots", @"\bgpose\b|\bphoto\s*booth\b|\bphotography\b|スタジオ"),
         Rule("Courtesans", TagCategory.Activity, "Courtesans / VIP hosts", @"\bcourtesans?\b|\bcourts\b|\bvip\b|\bhosts?\b|\bescorts?\b"),
+        Rule("Hiring", TagCategory.Community, "Venue hiring staff", HiringPattern),
 
         // Venue Types
-        Rule("Club", TagCategory.VenueType, "Nightclub / rave", @"\b(?:night\s*)?club\b|\brave\b"),
-        Rule("Bar", TagCategory.VenueType, "Bar / pub / tavern", @"\bbar\b|\bpub\b|\btavern\b|\bsaloon\b"),
-        Rule("Bathhouse", TagCategory.VenueType, "Bathhouse / spa / onsen", @"\bbath\s*house\b|\bonsen\b|\bspa\b|\bhot\s*spring\b"),
-        Rule("Lounge", TagCategory.VenueType, "Lounge / chill spot", @"\blounge\b"),
-        Rule("Cafe", TagCategory.VenueType, "Cafe / bakery / restaurant / maid cafe", @"\bcafe\b|\bbakery\b|\bmaid\b|\bbistro\b|\brestaurant\b|\btea\s*house\b|\bcoffee\b"),
-        Rule("Casino", TagCategory.VenueType, "Casino venue", @"\bcasino\b"),
+        Rule("Club", TagCategory.VenueType, "Nightclub / rave", @"\b(?:night\s*)?club\b|\bnachtclub\b|\bbo[iî]te\b|\bdiscoth[eè]que\b|\brave\b|クラブ"),
+        Rule("Bar", TagCategory.VenueType, "Bar / pub / tavern", @"\bbar\b|\bpub\b|\btavern[e]?\b|\bauberge\b|\bkneipe\b|\bgasthaus\b|\bsaloon\b|バー|酒場"),
+        Rule("Bathhouse", TagCategory.VenueType, "Bathhouse / spa / onsen", @"\bbath\s*house\b|\bbadehaus\b|\bthermes\b|\bonsen\b|\bspa\b|\bhot\s*spring\b|温泉|銭湯"),
+        Rule("Lounge", TagCategory.VenueType, "Lounge / chill spot", @"\blounge\b|雑談"),
+        Rule("Cafe", TagCategory.VenueType, "Cafe / bakery / restaurant / maid cafe", @"\bcaf[eé]\b|\bbakery\b|\bb[aä]ckerei\b|\bsalon\s+de\s+th[eé]\b|\bmaid\b|\bbistro\b|\brestaurant\b|\btea\s*house\b|\bcoffee\b|カフェ|喫茶"),
+        Rule("Casino", TagCategory.VenueType, "Casino venue", @"\bcasino\b|カジノ"),
         Rule("Festival", TagCategory.VenueType, "Festival / market / fair", @"\bfestival\b|\bmarket\b|\bfair\b|\bbazaar\b"),
         Rule("Brothel", TagCategory.VenueType, "Brothel / adult club", @"\bbrothel\b"),
     ];
@@ -102,13 +106,101 @@ public static class KeywordTagger
         RegexTimeout);
 
     private const string SyncFriendlyPattern =
-        @"\bwi[-\s]?fi\b|\bsync\s*shells?\b|(?<!\blip[-\s])(?<!\bin\s)\bsync\b(?!\s+with\b)|\blightless\b|\bsnowcloak\b|\bmare\b|" +
+        @"\bwi[-\s]?fi\b|\bsync\s*shells?\b|(?<!\blip[-\s])(?<!\bin\s)\bsync\b(?!\s+(?:with|djs?)\b)|\bplayer\s*sync\b|\bpsync\b|\blightless\b|\bsnow\s*cloak\b|\bmss-[a-z0-9]{6,20}\b|\bmare\b|" +
         @"\bmagic\s+(?:is\s+on\b(?!\s+stage\b)|on\b(?!\s+stage\b)|code|key|id\b|shell|sync|friendly|enabled|active|available|up\b|in\s+bio|on\s+carrd|on\s+discord)\b|\bfree\s+magic\b";
+
+    private const string PlayerSyncPattern =
+        @"\bplayer\s*sync\b|\bpsync\b|\bplayersync\.io\b|\bps\s*(?:&|/|\+|and)\s*ll\b|\bll\s*(?:&|/|\+|and)\s*ps\b|\bps\s+(?:sync(?:shell)?|shell|id|code|broadcasts?)\b";
+
+    private const string LightlessPattern =
+        @"\blightless(?:\s+sync)?\b|\bmss-[a-z0-9]{6,20}\b|\bps\s*(?:&|/|\+|and)\s*ll\b|\bll\s*(?:&|/|\+|and)\s*ps\b|\bll\s+(?:sync(?:shell)?|shell|id|code)\b";
+
+    private const string SnowcloakPattern =
+        @"\bsnow\s*cloak\b|\bsc\s+(?:sync(?:shell)?|shell|id|code)\b";
+
+    internal const string HiringPattern =
+        @"\b(?:is\s+hiring|now\s+hiring|we(?:'re|\s+are)\s+hiring|also\s+hiring|hiring\s+(?:sfw\s+|nsfw\s+|new\s+|all\s+|experienced\s+)?(?:staff|hosts?|concierges?|bartenders?|dancers?|courts?|courtesans?|gamba|dealers?|djs?|bards?|photographers?|security|bouncers?)|hiring\s*[:!]|lf\s+staff|staff\s+wanted)\b";
+
+    private static readonly Regex ExplicitHiringRegex = new(
+        HiringPattern,
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
 
     private static readonly Regex ExplicitSyncFriendlyRegex = new(
         SyncFriendlyPattern,
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
+
+    private static readonly Regex ExplicitPlayerSyncRegex = new(
+        PlayerSyncPattern,
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex ExplicitLightlessRegex = new(
+        LightlessPattern,
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex ExplicitSnowcloakRegex = new(
+        SnowcloakPattern,
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Dictionary<string, int> BuiltInTagPriority = BuildTagPriorityMap();
+
+    private static Dictionary<string, int> BuildTagPriorityMap()
+    {
+        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var order = new[]
+        {
+            "18+", "21+", "NSFW", "SFW", "ERP",
+            "PSync", "LL", "Snow", "Sync",
+            "DJ", "Music", "Gamba", "Casino", "Giveaways", "RP", "Open Stage", "Gpose", "Courtesans",
+            "Club", "Bar", "Lounge", "Cafe", "Bathhouse", "Festival", "Brothel",
+            "LGBTQ+", "AFK", "24/7", "Hiring",
+        };
+        for (var i = 0; i < order.Length; i++)
+            map[order[i]] = i;
+        return map;
+    }
+
+    public static IReadOnlyList<string> ExtractSyncClientTags(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return Array.Empty<string>();
+
+        var result = new List<string>(4);
+        if (SafeIsMatch(ExplicitPlayerSyncRegex, text))
+            result.Add("PSync");
+        if (SafeIsMatch(ExplicitLightlessRegex, text))
+            result.Add("LL");
+        if (SafeIsMatch(ExplicitSnowcloakRegex, text))
+            result.Add("Snow");
+        if (result.Count > 0)
+            result.Add("Sync");
+        return result;
+    }
+
+    public static IReadOnlyList<string> OrderTagsByPriority(IEnumerable<string> tags)
+    {
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var t in tags)
+        {
+            var trimmed = t?.Trim();
+            if (!string.IsNullOrEmpty(trimmed) && seen.Add(trimmed))
+                list.Add(trimmed);
+        }
+
+        list.Sort((a, b) =>
+        {
+            var pa = BuiltInTagPriority.TryGetValue(a, out var va) ? va : 1000;
+            var pb = BuiltInTagPriority.TryGetValue(b, out var vb) ? vb : 1000;
+            var cmp = pa.CompareTo(pb);
+            return cmp != 0 ? cmp : string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+        });
+        return list;
+    }
 
     private static readonly Regex ExplicitNonNegatedErpRegex = new(
         @"(?<!\bno\s)(?<!\bnot\s)(?<!\banti[-\s])(?<!\bnon[-\s])\berp\b",
@@ -140,8 +232,30 @@ public static class KeywordTagger
                 tags.Add("Open Stage");
             if (!seen.Contains("ERP") && SafeIsMatch(ExplicitNonNegatedErpRegex, normalizedText) && seen.Add("ERP"))
                 tags.Add("ERP");
-            if (!seen.Contains("Sync") && SafeIsMatch(ExplicitSyncFriendlyRegex, normalizedText) && seen.Add("Sync"))
+            if (!seen.Contains("Hiring") && SafeIsMatch(ExplicitHiringRegex, normalizedText) && seen.Add("Hiring"))
+                tags.Add("Hiring");
+            if (!seen.Contains("PSync") && SafeIsMatch(ExplicitPlayerSyncRegex, normalizedText) && seen.Add("PSync"))
+                tags.Add("PSync");
+            if (!seen.Contains("LL") && SafeIsMatch(ExplicitLightlessRegex, normalizedText) && seen.Add("LL"))
+                tags.Add("LL");
+            if (!seen.Contains("Snow") && SafeIsMatch(ExplicitSnowcloakRegex, normalizedText) && seen.Add("Snow"))
+                tags.Add("Snow");
+            if (!seen.Contains("Sync") &&
+                (seen.Contains("PSync") || seen.Contains("LL") || seen.Contains("Snow") || SafeIsMatch(ExplicitSyncFriendlyRegex, normalizedText)) &&
+                seen.Add("Sync"))
+            {
                 tags.Add("Sync");
+            }
+
+            // For non-English (FR/DE/JP) text containing accents or Kana/Kanji, supplement English encoder tags with built-in rules
+            if (HasNonEnglishScript(normalizedText))
+            {
+                foreach (var rule in BuiltInRules)
+                {
+                    if (!seen.Contains(rule.Definition.Name) && SafeIsMatch(rule.Pattern, normalizedText) && seen.Add(rule.Definition.Name))
+                        tags.Add(rule.Definition.Name);
+                }
+            }
         }
 
         if (customRules is not null)
@@ -178,6 +292,8 @@ public static class KeywordTagger
         // If DJ is detected, also tag Music for easy searching
         if (seen.Contains("DJ") && seen.Add("Music"))
             tags.Add("Music");
+        if ((seen.Contains("PSync") || seen.Contains("LL") || seen.Contains("Snow")) && seen.Add("Sync"))
+            tags.Add("Sync");
 
         if (customRules is not null)
         {
@@ -411,6 +527,22 @@ public static class KeywordTagger
                 return true;
 
             idx = found + 1;
+        }
+
+        return false;
+    }
+
+    private static bool HasNonEnglishScript(string text)
+    {
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if ((c >= 0x00C0 && c <= 0x017F) || // Latin accented (FR/DE)
+                (c >= 0x3040 && c <= 0x30FF) || // Hiragana & Katakana
+                (c >= 0x4E00 && c <= 0x9FFF))   // CJK Unified Ideographs
+            {
+                return true;
+            }
         }
 
         return false;

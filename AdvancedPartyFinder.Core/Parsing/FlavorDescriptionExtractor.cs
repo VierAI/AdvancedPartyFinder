@@ -120,6 +120,28 @@ public static class FlavorDescriptionExtractor
 
         descSpans.Sort((a, b) => a.Start.CompareTo(b.Start));
 
+        // Snap every DESC span to whole hyphenated-word boundaries so subword splits never slice "WI-FI" -> "FI"
+        var nonDescSpans = new List<DecodedSpan>(pred.Spans.Count);
+        for (var i = 0; i < pred.Spans.Count; i++)
+        {
+            var sp = pred.Spans[i];
+            if (sp.Label == "DESC")
+                continue;
+            if (StripBioLabels.Contains(sp.Label) || i == primaryNameIndex)
+                nonDescSpans.Add(sp);
+        }
+
+        for (var i = 0; i < descSpans.Count; i++)
+        {
+            var (snapStart, snapEnd) = ExpandDescSpanToWordBoundaries(
+                normalizedText,
+                descSpans[i].Start,
+                descSpans[i].End,
+                nonDescSpans);
+            if (snapStart != descSpans[i].Start || snapEnd != descSpans[i].End)
+                descSpans[i] = descSpans[i] with { Start = snapStart, End = snapEnd };
+        }
+
         var mergedSegments = new List<string>(descSpans.Count);
         var curStart = descSpans[0].Start;
         var curEnd = descSpans[0].End;
@@ -127,7 +149,9 @@ public static class FlavorDescriptionExtractor
         for (var i = 1; i < descSpans.Count; i++)
         {
             var next = descSpans[i];
-            if (next.Start >= curEnd && IsOnlyWhitespaceOrInlineSep(normalizedText, curEnd, next.Start))
+            if (next.Start <= curEnd ||
+                IsOnlyWhitespaceOrInlineSep(normalizedText, curEnd, next.Start) ||
+                CanBridgeShortProseGap(normalizedText, curEnd, next.Start, nonDescSpans))
             {
                 curEnd = Math.Max(curEnd, next.End);
             }
@@ -163,8 +187,19 @@ public static class FlavorDescriptionExtractor
         if (string.IsNullOrWhiteSpace(encoderDesc))
             return residual;
 
+        encoderDesc = TryTrimRedundantLeadingName(encoderDesc, extractedName);
+        if (string.IsNullOrWhiteSpace(encoderDesc) || PureOpenStatusOnlyRegex.IsMatch(encoderDesc))
+            return residual;
+
         if (string.IsNullOrWhiteSpace(residual))
             return encoderDesc;
+
+        // If residual strictly preserves leading word(s) before encoderDesc (e.g. "Best " rescued from an overshot BIO NAME), prefer residual
+        if (residual.Length > encoderDesc.Length &&
+            residual.EndsWith(encoderDesc, StringComparison.OrdinalIgnoreCase))
+        {
+            return residual;
+        }
 
         var residualAlnum = CountAlphaNum(residual);
         var descAlnum = CountAlphaNum(encoderDesc);
@@ -505,6 +540,81 @@ public static class FlavorDescriptionExtractor
     private static bool IsLocationConnectorChar(char c) =>
         char.IsWhiteSpace(c) ||
         c is '-' or '–' or '—' or '/' or '|' or '│' or '>' or '<' or ',' or '.' or ':' or '@' or '•' or '·' or '★' or '☆' or '♥' or '♡' or '☀';
+
+    private static (int Start, int End) ExpandDescSpanToWordBoundaries(
+        string text,
+        int start,
+        int end,
+        IReadOnlyList<DecodedSpan> nonDescSpans)
+    {
+        var lo = Math.Clamp(start, 0, text.Length);
+        var hi = Math.Clamp(end, lo, text.Length);
+
+        var minAllowed = 0;
+        var maxAllowed = text.Length;
+        for (var i = 0; i < nonDescSpans.Count; i++)
+        {
+            var sp = nonDescSpans[i];
+            if (sp.End <= lo && sp.End > minAllowed)
+                minAllowed = sp.End;
+            if (sp.Start >= hi && sp.Start < maxAllowed)
+                maxAllowed = sp.Start;
+        }
+
+        while (lo > minAllowed && IsWordContinuationLeft(text, lo - 1))
+            lo--;
+
+        while (hi < maxAllowed && IsWordContinuationRight(text, hi))
+            hi++;
+
+        return (lo, hi);
+    }
+
+    private static bool IsWordContinuationLeft(string text, int idx)
+    {
+        var c = text[idx];
+        if (char.IsLetterOrDigit(c))
+            return true;
+        if (c is '-' or '\'' or '\u2019' && idx > 0 && char.IsLetterOrDigit(text[idx - 1]))
+            return true;
+        return false;
+    }
+
+    private static bool IsWordContinuationRight(string text, int idx)
+    {
+        var c = text[idx];
+        if (char.IsLetterOrDigit(c))
+            return true;
+        if (c is '-' or '\'' or '\u2019' && idx + 1 < text.Length && char.IsLetterOrDigit(text[idx + 1]))
+            return true;
+        return false;
+    }
+
+    private static bool CanBridgeShortProseGap(
+        string text,
+        int gapStart,
+        int gapEnd,
+        IReadOnlyList<DecodedSpan> nonDescSpans)
+    {
+        if (gapStart < 0 || gapEnd > text.Length || gapEnd <= gapStart || gapEnd - gapStart > 24)
+            return false;
+
+        for (var i = 0; i < nonDescSpans.Count; i++)
+        {
+            var sp = nonDescSpans[i];
+            if (sp.Start < gapEnd && sp.End > gapStart)
+                return false;
+        }
+
+        for (var i = gapStart; i < gapEnd; i++)
+        {
+            var c = text[i];
+            if (c is '|' or '│' or '\r' or '\n' or '•' or '★' or '☆' or '♥' or '♡' or '☀' or '♦' or '♣')
+                return false;
+        }
+
+        return true;
+    }
 
     private static bool IsOnlyWhitespaceOrInlineSep(string text, int start, int end)
     {

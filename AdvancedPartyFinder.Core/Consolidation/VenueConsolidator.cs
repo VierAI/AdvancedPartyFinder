@@ -87,7 +87,21 @@ public static class VenueConsolidator
         RegexTimeout);
 
     private static readonly Regex ExplicitNonVenueLfgRegex = new(
-        @"^\s*(?:[\[\(\{][^\]\)\}]{1,32}[\]\)\}]\s*)*(?:lf|lfg|lfm)\b|\b(?:lf|looking\s+for)\s+(?:an?\s+)?(?:active\s+|casual\s+|chill\s+|new\s+)?(?:18\+\s+|21\+\s+)?(?:fc|free\s+company|static|raid\s+group|friends?|rp\s+partner)\b",
+        @"^\s*(?:[\[\(\{][^\]\)\}]{1,32}[\]\)\}]\s*)*(?:lf|lfg|lfm)\b|" +
+        @"\b(?:lf|looking\s+for)\s+(?:an?\s+)?(?:active\s+|casual\s+|chill\s+|new\s+|steady\s+)?(?:18\+\s+|21\+\s+)?(?:fc|free\s+company|static|raid\s+group|friends?|rp\s+partner)\b|" +
+        @"\b(?:gamba\s+dealer|dealer|dj|bartender|dancer|host|courtesan|photographer|gposer?|bard|security|bouncer)\b[^|.\n]{0,36}\b(?:lf|looking\s+for)\s+(?:steady\s+|venue\s+|club\s+|shift\s+)*(?:work|shifts?|venues?|bookings?|gigs?|employment|hire)\b|" +
+        @"\b(?:lf|looking\s+for)\s+(?:steady\s+)?(?:venue\s+work|dj\s+work|dealer\s+work|bartend(?:er|ing)\s+work|shifts?|bookings?|gigs?)\b|" +
+        @"\b(?:freelance|available)\s+(?:gamba\s+dealer|dealer|dj|bartender|dancer|courtesan|photographer|bard)\s+for\s+hire\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex HiringOnlyRecruitmentRegex = new(
+        KeywordTagger.HiringPattern,
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex ExplicitOpenNowPhraseRegex = new(
+        @"\b(?:open\s+now|now\s+open|doors?\s+open|grand\s+opening|soft\s+opening)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -147,7 +161,7 @@ public static class VenueConsolidator
         var bioAddress = BioSpanAddressResolver.Resolve(pred.Spans, norm.NormalizedText, fallbackWorld, preferredRegion);
         var address = bioAddress is { IsNavigable: true }
             ? bioAddress
-            : (pred.IsVenue ? LocationParser.Parse(norm.NormalizedText, fallbackWorld, preferredRegion) : bioAddress);
+            : (LocationParser.Parse(norm.NormalizedText, fallbackWorld, preferredRegion) ?? bioAddress);
 
         var tags = KeywordTagger.MergeEncoderAndCustomTags(pred.Tags, norm.NormalizedText, customRules);
 
@@ -265,29 +279,139 @@ public static class VenueConsolidator
             nameEnd = mEnd;
         }
 
+        // 2b. If the encoder only tagged the tail proper noun of an "X of Y" title (e.g. "Book Wyrms of Eorzea" -> "Eorzea"),
+        // expand leftward across "of" + preceding TitleCase words when no non-NAME/DESC span overlaps.
+        if (TryExpandLeftwardOfPhrase(normalizedText, spans, nameStart, nameEnd, out var expandedStart))
+            nameStart = expandedStart;
+
         var cleaned = normalizedText[nameStart..nameEnd].Trim(trimChars.ToCharArray());
         if (cleaned.Length < 2)
             return null;
 
-        // 3. Preserve complete standalone boxed title if the encoder truncated a boxed phrase (e.g. boxed "DIV IDE" -> "DIV")
+        // 3. Preserve complete standalone boxed title if the encoder truncated a boxed phrase (e.g. boxed "DIV IDE" -> "DIV"),
+        // OR snap back to the boxed title if the encoder overshot mid-phrase into non-boxed theme text (e.g. "[ELUDED ECSTASY] Best Glams 2026" -> "ELUDED ECSTASY").
+        var stoppedMidPhrase = DidBioNameStopMidPhrase(normalizedText, nameEnd);
         if (norm.BoxedSegments.Count > 0)
         {
             foreach (var boxed in norm.BoxedSegments)
             {
-                if (boxed.Length <= cleaned.Length || boxed.Length > 42)
+                if (boxed.Length > 42)
                     continue;
 
-                if (boxed.StartsWith(cleaned + " ", StringComparison.OrdinalIgnoreCase) ||
-                    boxed.EndsWith(" " + cleaned, StringComparison.OrdinalIgnoreCase))
+                if (boxed.Length > cleaned.Length &&
+                    (boxed.StartsWith(cleaned + " ", StringComparison.OrdinalIgnoreCase) ||
+                     boxed.EndsWith(" " + cleaned, StringComparison.OrdinalIgnoreCase)))
                 {
                     var boxedIdx = normalizedText.IndexOf(boxed, StringComparison.OrdinalIgnoreCase);
                     if (boxedIdx >= 0 && !HasNonNameDescSpanOverlap(spans, boxedIdx, boxedIdx + boxed.Length))
                         return boxed;
                 }
+
+                if (stoppedMidPhrase &&
+                    boxed.Length >= 4 &&
+                    boxed.Length < cleaned.Length &&
+                    cleaned.StartsWith(boxed + " ", StringComparison.OrdinalIgnoreCase) &&
+                    IsMeaningfulTitlePrefix(boxed))
+                {
+                    return boxed;
+                }
             }
         }
 
+        // 4. Plain ALL-CAPS -> Mixed-Case mid-phrase overshoot snap (e.g. "ELUDED ECSTASY Best" before " Glams 2026")
+        if (stoppedMidPhrase && TrySnapAllCapsPrefixBeforeMixedTail(cleaned, out var allCapsPrefix))
+            return allCapsPrefix;
+
         return cleaned;
+    }
+
+    private static bool DidBioNameStopMidPhrase(string text, int nameEnd)
+    {
+        var pos = nameEnd;
+        while (pos < text.Length && char.IsWhiteSpace(text[pos]))
+        {
+            if (text[pos] is '\r' or '\n')
+                return false;
+            pos++;
+        }
+
+        if (pos >= text.Length || !char.IsLetterOrDigit(text[pos]))
+            return false;
+
+        var tail = text[pos..];
+        if (tail.StartsWith("is open", StringComparison.OrdinalIgnoreCase) ||
+            tail.StartsWith("now open", StringComparison.OrdinalIgnoreCase) ||
+            tail.StartsWith("open now", StringComparison.OrdinalIgnoreCase) ||
+            tail.StartsWith("is hiring", StringComparison.OrdinalIgnoreCase) ||
+            tail.StartsWith("now hiring", StringComparison.OrdinalIgnoreCase) ||
+            tail.StartsWith("hiring ", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsMeaningfulTitlePrefix(string prefix)
+    {
+        var letters = 0;
+        foreach (var ch in prefix)
+        {
+            if (char.IsLetter(ch))
+                letters++;
+        }
+
+        if (letters < 4)
+            return false;
+
+        var trimmed = prefix.Trim();
+        return !trimmed.Equals("CLUB", StringComparison.OrdinalIgnoreCase) &&
+               !trimmed.Equals("OPEN", StringComparison.OrdinalIgnoreCase) &&
+               !trimmed.Equals("LIVE", StringComparison.OrdinalIgnoreCase) &&
+               !trimmed.Equals("NEW", StringComparison.OrdinalIgnoreCase) &&
+               !trimmed.Equals("VENUE", StringComparison.OrdinalIgnoreCase) &&
+               !trimmed.Equals("CAFE", StringComparison.OrdinalIgnoreCase) &&
+               !trimmed.Equals("LOUNGE", StringComparison.OrdinalIgnoreCase) &&
+               !trimmed.Equals("BATHHOUSE", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TrySnapAllCapsPrefixBeforeMixedTail(string cleaned, out string prefix)
+    {
+        prefix = string.Empty;
+        var words = cleaned.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length < 2)
+            return false;
+
+        var splitIdx = -1;
+        for (var i = 0; i < words.Length; i++)
+        {
+            var hasUpper = false;
+            var hasLower = false;
+            foreach (var ch in words[i])
+            {
+                if (char.IsUpper(ch)) hasUpper = true;
+                else if (char.IsLower(ch)) hasLower = true;
+            }
+
+            if (hasLower)
+            {
+                splitIdx = i;
+                break;
+            }
+
+            if (!hasUpper && !words[i].All(c => char.IsDigit(c) || !char.IsLetter(c)))
+                return false;
+        }
+
+        if (splitIdx <= 0 || words.Length - splitIdx > 2)
+            return false;
+
+        var candidate = string.Join(' ', words.Take(splitIdx));
+        if (!IsMeaningfulTitlePrefix(candidate))
+            return false;
+
+        prefix = candidate;
+        return true;
     }
 
     private static bool TryExpandToEnclosingMarquee(
@@ -398,6 +522,73 @@ public static class VenueConsolidator
         }
 
         return false;
+    }
+
+    private static bool TryExpandLeftwardOfPhrase(
+        string text,
+        IReadOnlyList<DecodedSpan> spans,
+        int nameStart,
+        int nameEnd,
+        out int expandedStart)
+    {
+        expandedStart = nameStart;
+        if (nameStart < 5 || nameEnd <= nameStart)
+            return false;
+
+        // Check if text immediately before nameStart ends with " of " (case-insensitive)
+        var before = text[..nameStart];
+        var trimmedBefore = before.TrimEnd();
+        if (!trimmedBefore.EndsWith(" of", StringComparison.OrdinalIgnoreCase) &&
+            !trimmedBefore.EndsWith(" of the", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var connLen = trimmedBefore.EndsWith(" of the", StringComparison.OrdinalIgnoreCase) ? 7 : 3;
+        var prefixEnd = trimmedBefore.Length - connLen;
+        while (prefixEnd > 0 && char.IsWhiteSpace(text[prefixEnd - 1]))
+            prefixEnd--;
+
+        // Walk backward across 1..3 consecutive TitleCase words (e.g. "Book Wyrms") stopping at punctuation/sentence breaks
+        var cursor = prefixEnd;
+        var wordsAdded = 0;
+        var bestStart = nameStart;
+        while (cursor > 0 && wordsAdded < 3)
+        {
+            var wordEnd = cursor;
+            while (cursor > 0 && (char.IsLetterOrDigit(text[cursor - 1]) || text[cursor - 1] is '\'' or '-'))
+                cursor--;
+
+            var wordLen = wordEnd - cursor;
+            if (wordLen < 2 || !char.IsUpper(text[cursor]))
+                break;
+
+            var word = text[cursor..wordEnd];
+            if (word.Equals("The", StringComparison.OrdinalIgnoreCase) && wordsAdded == 0)
+                break;
+
+            bestStart = cursor;
+            wordsAdded++;
+
+            if (cursor == 0 || !char.IsWhiteSpace(text[cursor - 1]))
+                break;
+
+            while (cursor > 0 && char.IsWhiteSpace(text[cursor - 1]))
+                cursor--;
+
+            // Stop at sentence boundary (e.g. "? ", "! ", ". ", "| ")
+            if (cursor > 0 && text[cursor - 1] is '?' or '!' or '.' or '|' or ']' or ')' or ':' or ';')
+                break;
+        }
+
+        if (wordsAdded == 0 || (nameEnd - bestStart) > 48)
+            return false;
+
+        if (HasNonNameDescSpanOverlap(spans, bestStart, nameStart))
+            return false;
+
+        expandedStart = bestStart;
+        return true;
     }
 
     public static IReadOnlyList<ConsolidatedVenue> Consolidate(
@@ -645,6 +836,397 @@ public static class VenueConsolidator
         return result;
     }
 
+    /// <summary>
+    /// Enriches live in-game PF venues with external web directory metadata (websites, Discord invites,
+    /// Sync/Mare codes, tags) and optionally appends non-PF web venues according to <paramref name="mode"/>.
+    /// </summary>
+    public static IReadOnlyList<ConsolidatedVenue> MergeWithWebDirectory(
+        IReadOnlyList<ConsolidatedVenue> pfVenues,
+        IReadOnlyList<WebVenueRecord> webRecords,
+        WebVenueDisplayMode mode,
+        DateTimeOffset? utcNow = null)
+    {
+        if (webRecords.Count == 0)
+            return pfVenues;
+
+        var now = utcNow ?? DateTimeOffset.UtcNow;
+        var byAddress = new Dictionary<string, List<WebVenueRecord>>(StringComparer.OrdinalIgnoreCase);
+        var byHost = new Dictionary<string, List<WebVenueRecord>>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var rec in webRecords)
+        {
+            if (rec.Address is { IsNavigable: true } addr)
+            {
+                if (!byAddress.TryGetValue(addr.CanonicalKey, out var list))
+                {
+                    list = [];
+                    byAddress[addr.CanonicalKey] = list;
+                }
+
+                list.Add(rec);
+            }
+
+            foreach (var url in rec.Urls)
+            {
+                var hostKey = ExtractCustomWebsiteHost(url);
+                if (hostKey is null)
+                    continue;
+
+                if (!byHost.TryGetValue(hostKey, out var hList))
+                {
+                    hList = [];
+                    byHost[hostKey] = hList;
+                }
+
+                hList.Add(rec);
+            }
+        }
+
+        var matchedRecordIds = new HashSet<string>(StringComparer.Ordinal);
+        var merged = new List<ConsolidatedVenue>(pfVenues.Count + 32);
+
+        foreach (var venue in pfVenues)
+        {
+            List<WebVenueRecord>? matches = null;
+            if (venue.Address is { IsNavigable: true } addr && byAddress.TryGetValue(addr.CanonicalKey, out var addrMatches))
+            {
+                matches = addrMatches;
+            }
+            else
+            {
+                foreach (var url in venue.Urls)
+                {
+                    var hostKey = ExtractCustomWebsiteHost(url);
+                    if (hostKey is not null && byHost.TryGetValue(hostKey, out var hostMatches))
+                    {
+                        matches = hostMatches;
+                        break;
+                    }
+                }
+            }
+
+            if (matches is null || matches.Count == 0)
+            {
+                merged.Add(venue);
+                continue;
+            }
+
+            var extraUrls = new List<string>(venue.Urls);
+            var seenUrls = new HashSet<string>(venue.Urls, StringComparer.OrdinalIgnoreCase);
+            var extraTags = new List<string>(venue.Tags);
+            var seenTags = new HashSet<string>(venue.Tags, StringComparer.OrdinalIgnoreCase);
+            var sources = new List<string>(2);
+            var seenSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string? bannerUrl = venue.WebBannerUrl;
+            var mergedShells = new List<VenueSyncShell>(venue.SyncShells);
+            DateTimeOffset? lastMod = venue.WebLastModifiedUtc;
+            var flavor = venue.FlavorDescription;
+
+            foreach (var rec in matches)
+            {
+                matchedRecordIds.Add($"{rec.Source}:{rec.SourceId}");
+                if (seenSources.Add(rec.Source))
+                    sources.Add(rec.Source);
+
+                foreach (var u in rec.Urls)
+                {
+                    if (seenUrls.Add(u))
+                        extraUrls.Add(u);
+                }
+
+                foreach (var t in rec.Tags)
+                {
+                    if (seenTags.Add(t))
+                        extraTags.Add(t);
+                }
+
+                if (string.IsNullOrEmpty(bannerUrl) && !string.IsNullOrWhiteSpace(rec.BannerUrl))
+                    bannerUrl = rec.BannerUrl;
+
+                if (rec.SyncShells.Count > 0)
+                    mergedShells.AddRange(rec.SyncShells);
+
+                if (string.IsNullOrWhiteSpace(flavor) && !string.IsNullOrWhiteSpace(rec.FlavorDescription))
+                    flavor = rec.FlavorDescription;
+
+                if (rec.LastModifiedUtc is { } lm && (!lastMod.HasValue || lm > lastMod.Value))
+                    lastMod = lm;
+            }
+
+            var dedupShells = WebDirectoryParsers.MergeSyncShells(mergedShells);
+            foreach (var st in WebDirectoryParsers.GetTagsForSyncShells(dedupShells))
+            {
+                if (seenTags.Add(st))
+                    extraTags.Add(st);
+            }
+
+            var orderedTags = KeywordTagger.OrderTagsByPriority(extraTags);
+            var syncSearch = string.Join(' ', dedupShells.Select(s => s.DisplayText));
+            var extraSearch = $"{string.Join(' ', extraUrls)} {string.Join(' ', orderedTags)} {syncSearch}".ToLowerInvariant();
+            merged.Add(venue with
+            {
+                Urls = extraUrls,
+                Tags = orderedTags,
+                FlavorDescription = flavor,
+                WebSources = sources,
+                WebBannerUrl = bannerUrl,
+                SyncShells = dedupShells,
+                WebLastModifiedUtc = lastMod,
+                SearchBlob = string.IsNullOrWhiteSpace(extraSearch) ? venue.SearchBlob : $"{venue.SearchBlob} {extraSearch}",
+            });
+        }
+
+        if (mode == WebVenueDisplayMode.EnrichOnly)
+            return merged;
+
+        var webIndexByKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < merged.Count; i++)
+            webIndexByKey[merged[i].ConsolidationKey] = i;
+
+        foreach (var rec in webRecords)
+        {
+            if (matchedRecordIds.Contains($"{rec.Source}:{rec.SourceId}"))
+                continue;
+
+            var eligible = mode == WebVenueDisplayMode.IncludeLiveConfirmed
+                ? rec.IsLiveConfirmedToday
+                : (rec.IsLiveConfirmedToday || rec.IsScheduledOpenNow);
+            if (!eligible)
+                continue;
+
+            var key = rec.Address is { IsNavigable: true } wAddr
+                ? $"addr:{wAddr.CanonicalKey}"
+                : $"web:{rec.Source.ToLowerInvariant()}:{rec.SourceId}";
+
+            if (webIndexByKey.TryGetValue(key, out var existingIdx))
+            {
+                // Merge second external directory (e.g. Partake.gg + FFXIV Venues) into the existing non-PF row
+                var existing = merged[existingIdx];
+                if (existing.IsWebOnly)
+                {
+                    var combSources = existing.WebSources.Contains(rec.Source, StringComparer.OrdinalIgnoreCase)
+                        ? existing.WebSources
+                        : existing.WebSources.Concat([rec.Source]).ToList();
+                    var combUrls = existing.Urls.Concat(rec.Urls).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                    var combTags = KeywordTagger.OrderTagsByPriority(existing.Tags.Concat(rec.Tags));
+                    var combShells = WebDirectoryParsers.MergeSyncShells(existing.SyncShells, rec.SyncShells);
+                    var combBanner = !string.IsNullOrWhiteSpace(existing.WebBannerUrl) ? existing.WebBannerUrl : rec.BannerUrl;
+                    var combLastMod = existing.WebLastModifiedUtc is { } eLm && rec.LastModifiedUtc is { } rLm
+                        ? (rLm > eLm ? rLm : eLm)
+                        : (existing.WebLastModifiedUtc ?? rec.LastModifiedUtc);
+                    merged[existingIdx] = existing with
+                    {
+                        IsWebLiveConfirmed = existing.IsWebLiveConfirmed || rec.IsLiveConfirmedToday,
+                        WebSources = combSources,
+                        Urls = combUrls,
+                        Tags = combTags,
+                        SyncShells = combShells,
+                        WebBannerUrl = combBanner,
+                        WebLastModifiedUtc = combLastMod,
+                    };
+                }
+
+                continue;
+            }
+
+            webIndexByKey[key] = merged.Count;
+
+            VenueSchedule? sched = null;
+            if (rec.Is24x7)
+            {
+                sched = new VenueSchedule { RawText = "24/7", Is24x7 = true, IsExplicitOpenNow = true, HasTimezone = true };
+            }
+            else if (rec.ActiveWindowStartUtc.HasValue || rec.ActiveWindowEndUtc.HasValue)
+            {
+                sched = new VenueSchedule
+                {
+                    RawText = rec.IsLiveConfirmedToday ? "Live (Web)" : "Scheduled (Web)",
+                    IsExplicitOpenNow = rec.IsLiveConfirmedToday || rec.IsScheduledOpenNow,
+                    HasTimezone = true,
+                    StartUtc = rec.ActiveWindowStartUtc,
+                    EndUtc = rec.ActiveWindowEndUtc,
+                };
+            }
+
+            var primaryWorld = rec.Address?.World ?? string.Empty;
+            var primaryDc = rec.Address?.DataCenter ?? string.Empty;
+            var primaryRegion = rec.Address?.Region ?? string.Empty;
+            var searchBlob = string.Join(' ',
+                rec.Name,
+                rec.FlavorDescription,
+                rec.Description,
+                rec.Address?.DisplayString ?? string.Empty,
+                primaryWorld,
+                primaryDc,
+                primaryRegion,
+                string.Join(' ', rec.Tags),
+                string.Join(' ', rec.Urls),
+                string.Join(' ', rec.SyncShells.Select(s => s.DisplayText)),
+                rec.Source).ToLowerInvariant();
+
+            merged.Add(new ConsolidatedVenue
+            {
+                ConsolidationKey = key,
+                DisplayName = rec.Name,
+                FlavorDescription = rec.FlavorDescription,
+                PrimaryNormalizedDescription = string.IsNullOrWhiteSpace(rec.Description) ? rec.FlavorDescription : rec.Description,
+                PrimaryRawDescription = string.IsNullOrWhiteSpace(rec.Description) ? rec.FlavorDescription : rec.Description,
+                PrimaryListingId = 0,
+                Address = rec.Address,
+                PrimaryWorld = primaryWorld,
+                PrimaryDataCenter = primaryDc,
+                PrimaryRegion = primaryRegion,
+                Tags = rec.Tags,
+                Urls = rec.Urls,
+                ScheduleHint = sched?.RawText,
+                Schedule = sched,
+                Shouters = Array.Empty<ParsedListing>(),
+                FirstSeenUtc = rec.ActiveWindowStartUtc ?? now,
+                LastSeenUtc = rec.LastModifiedUtc ?? now,
+                MaxSecondsRemaining = 0,
+                IsOtherCategory = true,
+                IsLikelyVenue = true,
+                IsWebOnly = true,
+                IsWebLiveConfirmed = rec.IsLiveConfirmedToday,
+                WebSources = [rec.Source],
+                WebBannerUrl = rec.BannerUrl,
+                SyncShells = rec.SyncShells,
+                WebLastModifiedUtc = rec.LastModifiedUtc,
+                SearchBlob = searchBlob,
+            });
+        }
+
+        return merged;
+    }
+
+    /// <summary>
+    /// Folds cached website-discovered SyncShells, client tags (PSync, LL, Snow, Sync),
+    /// fallback Carrd housing locations (when the PF ad itself omitted an address),
+    /// and Carrd page title rescue into consolidated venues.
+    /// </summary>
+    public static IReadOnlyList<ConsolidatedVenue> ApplyWebsiteSyncEnrichment(
+        IReadOnlyList<ConsolidatedVenue> venues,
+        Func<IReadOnlyList<string>, WebDirectoryParsers.WebsiteScrapedMetadata?> lookup)
+    {
+        if (venues.Count == 0)
+            return venues;
+
+        List<ConsolidatedVenue>? updated = null;
+        for (var i = 0; i < venues.Count; i++)
+        {
+            var venue = venues[i];
+            if (venue.Urls.Count == 0)
+            {
+                updated?.Add(venue);
+                continue;
+            }
+
+            var extra = lookup(venue.Urls);
+            if (extra is null)
+            {
+                updated?.Add(venue);
+                continue;
+            }
+
+            var hasShellsOrTags = extra.Shells.Count > 0 || extra.ClientTags.Count > 0;
+            var adoptWebAddress = venue.Address is not { IsNavigable: true } && extra.Address is { IsNavigable: true };
+            var adoptWebTitle = !string.IsNullOrWhiteSpace(extra.PageTitle) &&
+                                !venue.DisplayName.Contains(' ') &&
+                                extra.PageTitle.Length > venue.DisplayName.Length &&
+                                extra.PageTitle.Contains(venue.DisplayName, StringComparison.OrdinalIgnoreCase) &&
+                                venue.PrimaryNormalizedDescription.Contains(extra.PageTitle, StringComparison.OrdinalIgnoreCase);
+
+            if (!hasShellsOrTags && !adoptWebAddress && !adoptWebTitle)
+            {
+                updated?.Add(venue);
+                continue;
+            }
+
+            var mergedShells = extra.Shells.Count > 0
+                ? WebDirectoryParsers.MergeSyncShells(venue.SyncShells, extra.Shells)
+                : venue.SyncShells;
+            var mergedTags = hasShellsOrTags
+                ? KeywordTagger.OrderTagsByPriority(
+                    venue.Tags
+                        .Concat(extra.ClientTags)
+                        .Concat(WebDirectoryParsers.GetTagsForSyncShells(mergedShells)))
+                : venue.Tags;
+
+            if (updated is null)
+            {
+                updated = new List<ConsolidatedVenue>(venues.Count);
+                for (var k = 0; k < i; k++)
+                    updated.Add(venues[k]);
+            }
+
+            var nextAddress = adoptWebAddress ? extra.Address : venue.Address;
+            var nextWorld = adoptWebAddress && !string.IsNullOrWhiteSpace(extra.Address!.World) ? extra.Address.World : venue.PrimaryWorld;
+            var nextDc = adoptWebAddress && !string.IsNullOrWhiteSpace(extra.Address!.DataCenter) ? extra.Address.DataCenter : venue.PrimaryDataCenter;
+            var nextRegion = adoptWebAddress && !string.IsNullOrWhiteSpace(extra.Address!.Region) ? extra.Address.Region : venue.PrimaryRegion;
+            var nextName = adoptWebTitle ? extra.PageTitle! : venue.DisplayName;
+
+            var syncText = string.Join(' ', mergedShells.Select(s => s.DisplayText));
+            var tagText = string.Join(' ', extra.ClientTags);
+            var addrText = adoptWebAddress ? extra.Address!.DisplayString : string.Empty;
+            var titleText = adoptWebTitle ? extra.PageTitle! : string.Empty;
+            var addSearch = $"{tagText} {syncText} {addrText} {titleText}".Trim().ToLowerInvariant();
+
+            updated.Add(venue with
+            {
+                DisplayName = nextName,
+                Address = nextAddress,
+                AddressFromWebsite = adoptWebAddress || venue.AddressFromWebsite,
+                PrimaryWorld = nextWorld,
+                PrimaryDataCenter = nextDc,
+                PrimaryRegion = nextRegion,
+                SyncShells = mergedShells,
+                Tags = mergedTags,
+                SearchBlob = string.IsNullOrEmpty(addSearch) ? venue.SearchBlob : $"{venue.SearchBlob} {addSearch}",
+            });
+        }
+
+        return updated ?? venues;
+    }
+
+    private static string? ExtractCustomWebsiteHost(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return null;
+
+        var candidate = url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                        url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            ? url
+            : $"https://{url}";
+
+        if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri))
+            return null;
+
+        var host = uri.Host.ToLowerInvariant();
+        if (host.StartsWith("www.", StringComparison.Ordinal))
+            host = host[4..];
+
+        if (host is "ffxivvenues.com" or "partake.gg" or "discord.gg" or "discord.com" or "twitch.tv" or "linktr.ee" or "x.com" or "twitter.com")
+            return null;
+
+        return host;
+    }
+
+    private static bool HasLocalizedScript(string text)
+    {
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if ((c >= 0x00C0 && c <= 0x017F) ||
+                (c >= 0x3040 && c <= 0x30FF) ||
+                (c >= 0x4E00 && c <= 0x9FFF))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static IReadOnlyList<ConsolidatedVenue> FilterAndSort(
         IEnumerable<ConsolidatedVenue> venues,
         VenueFilterOptions options,
@@ -694,9 +1276,18 @@ public static class VenueConsolidator
                 !string.Equals(v.PrimaryWorld, options.WorldFilter, StringComparison.OrdinalIgnoreCase))
                 return false;
 
-            if (options.DistrictFilter is { } dist && dist != HousingDistrict.Unknown &&
-                v.Address?.District != dist)
+            if (options.OnlyOutdoorLocations)
+            {
+                var isOutdoorOrWardLandmark = v.Address is { IsOutdoor: true } ||
+                                              v.Address is { HasWardOnly: true, Landmark: not null };
+                if (!isOutdoorOrWardLandmark)
+                    return false;
+            }
+            else if (options.DistrictFilter is { } dist && dist != HousingDistrict.Unknown &&
+                     v.Address?.District != dist)
+            {
                 return false;
+            }
 
             if (options.ExcludedTags.Count > 0)
             {
@@ -878,10 +1469,44 @@ public static class VenueConsolidator
             }
         }
 
+        var isHiringOnly = false;
+        if (bestAddress is not { IsNavigable: true } &&
+            bestParsedSchedule is not { IsExplicitOpenNow: true })
+        {
+            try
+            {
+                isHiringOnly = HiringOnlyRecruitmentRegex.IsMatch(primary.NormalizedDescription) &&
+                               !ExplicitOpenNowPhraseRegex.IsMatch(primary.NormalizedDescription);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                isHiringOnly = false;
+            }
+        }
+
         var anyEncoder = group.Any(x => x.EncoderIsVenue.HasValue);
-        var isLikelyVenue = anyEncoder
-            ? group.Any(x => x.EncoderIsVenue == true)
-            : (hasVenueAnchor && !isExplicitNonVenueLfg);
+        var encoderOrOutdoorOk = !anyEncoder ||
+                                 group.Any(x => x.EncoderIsVenue == true) ||
+                                 bestAddress is { IsOutdoor: true };
+        var isLikelyVenue = hasVenueAnchor &&
+                            !isExplicitNonVenueLfg &&
+                            !isHiringOnly &&
+                            encoderOrOutdoorOk;
+
+        // Rescue localized FR/DE/JP ads with a navigable housing address when English-vocab MiniLM misses them
+        if (!isLikelyVenue &&
+            bestAddress is { IsNavigable: true } &&
+            !isExplicitNonVenueLfg &&
+            !isHiringOnly &&
+            HasLocalizedScript(primary.NormalizedDescription))
+        {
+            isLikelyVenue = true;
+        }
+
+        var pfSyncShells = WebDirectoryParsers.MergeSyncShells(
+            group.Select(x => WebDirectoryParsers.ExtractSyncShellsFromText(x.NormalizedDescription)).ToArray());
+        var finalTags = KeywordTagger.OrderTagsByPriority(
+            mergedTags.Concat(WebDirectoryParsers.GetTagsForSyncShells(pfSyncShells)));
 
         return new ConsolidatedVenue
         {
@@ -895,10 +1520,11 @@ public static class VenueConsolidator
             PrimaryWorld = primaryWorld,
             PrimaryDataCenter = primaryDc,
             PrimaryRegion = primaryRegion,
-            Tags = mergedTags,
+            Tags = finalTags,
             Urls = mergedUrls,
             ScheduleHint = bestSchedule,
             Schedule = bestParsedSchedule,
+            SyncShells = pfSyncShells,
             Shouters = group
                 .OrderByDescending(x => x.Raw.LastSeenUtc)
                 .ThenBy(x => x.Raw.CreatorName, StringComparer.OrdinalIgnoreCase)
@@ -908,6 +1534,7 @@ public static class VenueConsolidator
             MaxSecondsRemaining = group.Max(x => x.Raw.SecondsRemaining),
             IsOtherCategory = group.Any(x => x.Raw.IsOtherCategory),
             IsLikelyVenue = isLikelyVenue,
+            IsHiringOnly = isHiringOnly,
             SearchBlob = string.Join(' ', searchParts).ToLowerInvariant(),
         };
     }

@@ -13,7 +13,7 @@ public static class VenueNameExtractor
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
 
     private static readonly Regex SplitTriggersRegex = new(
-        @"\s*(?:\||│|★|☆|♥|♡|☃|•|·|※|—|--|\bis\s+open\b|\bnow\s+open\b|\blive\s+dj|\b18\+|\b21\+|\bnsfw\b|\bsfw\b|\b\d{1,2}/\d{1,2}\b)",
+        @"\s*(?:\||│|★|☆|♥|♡|☃|•|·|※|—|--|\bis\s+open\b|\bnow\s+open\b|\bis\s+hiring\b|\bnow\s+hiring\b|\bhiring\b|\blive\s+dj|\b18\+|\b21\+|\bnsfw\b|\bsfw\b|\b\d{1,2}/\d{1,2}\b)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 

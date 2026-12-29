@@ -13,53 +13,93 @@ public sealed class SettingsWindow : Window
     private readonly Action saveConfig;
     private readonly Action notifyConfigChanged;
     private readonly ApfEncoderService? encoderService;
+    private readonly WebVenueDirectoryService? webDirectoryService;
 
     private string newTagName = string.Empty;
     private string newTagKeywords = string.Empty;
     private bool newTagUseRegex;
     private string newTagError = string.Empty;
     private string newBlacklistTerm = string.Empty;
+    private int activeSettingsTab;
 
     public SettingsWindow(
         Configuration config,
         Action saveConfig,
         Action notifyConfigChanged,
-        ApfEncoderService? encoderService = null)
+        ApfEncoderService? encoderService = null,
+        WebVenueDirectoryService? webDirectoryService = null)
         : base("Advanced Party Finder Settings###AdvancedPartyFinderSettings")
     {
         this.config = config;
         this.saveConfig = saveConfig;
         this.notifyConfigChanged = notifyConfigChanged;
         this.encoderService = encoderService;
+        this.webDirectoryService = webDirectoryService;
 
         Size = new Vector2(560, 500);
         SizeCondition = ImGuiCond.FirstUseEver;
     }
 
-    public override void Draw()
+    public override void Draw() => DrawEmbeddedContent();
+
+    /// <summary>
+    /// Renders the settings tabs & body inside MainWindow's sleek in-window Settings overlay sub-window.
+    /// </summary>
+    public void DrawEmbeddedContent()
     {
-        if (!ImGui.BeginTabBar("SettingsTabs"))
-            return;
+        DrawPillTabSelector();
+        ImGui.Spacing();
 
-        if (ImGui.BeginTabItem("Scanner & UI"))
+        ImGui.BeginChild("##EmbeddedSettingsScrollBody", new Vector2(0, 0), false);
+        try
         {
-            DrawScannerAndUiTab();
-            ImGui.EndTabItem();
+            switch (activeSettingsTab)
+            {
+                case 1:
+                    DrawCustomTagsTab();
+                    break;
+                case 2:
+                    DrawBlacklistTab();
+                    break;
+                default:
+                    DrawScannerAndUiTab();
+                    break;
+            }
         }
-
-        if (ImGui.BeginTabItem("Custom Tags"))
+        finally
         {
-            DrawCustomTagsTab();
-            ImGui.EndTabItem();
+            ImGui.EndChild();
         }
+    }
 
-        if (ImGui.BeginTabItem("Blacklist & Hidden"))
+    private void DrawPillTabSelector()
+    {
+        ReadOnlySpan<string> tabs = ["Scanner & Directories", "Custom Tags", "Blacklist & Hidden"];
+        for (var i = 0; i < tabs.Length; i++)
         {
-            DrawBlacklistTab();
-            ImGui.EndTabItem();
-        }
+            if (i > 0)
+                ImGui.SameLine(0, 6);
 
-        ImGui.EndTabBar();
+            var active = activeSettingsTab == i;
+            var bg = active
+                ? new Vector4(0.22f, 0.48f, 0.76f, 0.96f)
+                : new Vector4(0.18f, 0.20f, 0.25f, 0.90f);
+            var hover = active
+                ? new Vector4(0.26f, 0.54f, 0.84f, 1.0f)
+                : new Vector4(0.25f, 0.28f, 0.34f, 0.95f);
+
+            ImGui.PushStyleColor(ImGuiCol.Button, bg);
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, hover);
+            ImGui.PushStyleColor(ImGuiCol.ButtonActive, hover);
+            ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 12f);
+            ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(14f, 5f));
+
+            if (ImGui.Button($"{tabs[i]}##SettingsPillTab_{i}"))
+                activeSettingsTab = i;
+
+            ImGui.PopStyleVar(2);
+            ImGui.PopStyleColor(3);
+        }
     }
 
     private void DrawScannerAndUiTab()
@@ -108,7 +148,7 @@ public sealed class SettingsWindow : Window
         }
 
         var useEncoder = config.UseMlVenueEncoder;
-        if (ImGui.Checkbox("Use ML Venue Encoder (trial-v3c ONNX, automatic regex fallback)", ref useEncoder))
+        if (ImGui.Checkbox("Use ML Venue Encoder (trial-v4 ONNX, automatic regex fallback)", ref useEncoder))
         {
             config.UseMlVenueEncoder = useEncoder;
             changed = true;
@@ -217,6 +257,34 @@ public sealed class SettingsWindow : Window
         {
             config.ConfirmBeforeOpeningWebLinks = confirmWeb;
             changed = true;
+        }
+
+        ImGui.Spacing();
+        ImGui.TextUnformatted("External Web Directories & Venue Enrichment (Enabled by Default)");
+        ImGui.Separator();
+
+        var enableWebDirs = config.EnableWebVenueDirectories;
+        if (ImGui.Checkbox("Enable external web venue enrichment (ffxivvenues.com, partake.gg & *.carrd.co / *.crd.co)", ref enableWebDirs))
+        {
+            config.EnableWebVenueDirectories = enableWebDirs;
+            changed = true;
+            if (enableWebDirs)
+                webDirectoryService?.EnsureFresh();
+        }
+
+        ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.66f, 0.70f, 0.78f, 1f));
+        ImGui.TextWrapped("When enabled (on by default), APF fetches public venue listings from api.ffxivvenues.com and api.partake.gg, loads venue banner images over HTTPS when you select a venue, and scans *.carrd.co / *.crd.co pages over HTTPS for fallback venue locations and PlayerSync / Lightless / Snowcloak syncshells. Other venue domains are never fetched automatically unless you explicitly click Scan Website in a venue's details.");
+        ImGui.PopStyleColor();
+
+        if (webDirectoryService is not null)
+        {
+            ImGui.TextDisabled($"Web directories: {webDirectoryService.StatusSummary}");
+            ImGui.BeginDisabled(!config.EnableWebVenueDirectories || webDirectoryService.IsFetching);
+            if (ImGui.SmallButton("Refresh Web Directories"))
+                webDirectoryService.TriggerManualRefresh();
+            ImGui.EndDisabled();
+            ImGui.SameLine();
+            ImGui.TextDisabled("Venue data powered by ffxivvenues.com and partake.gg");
         }
 
         if (changed)

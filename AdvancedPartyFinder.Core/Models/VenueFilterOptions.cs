@@ -17,6 +17,7 @@ public sealed class VenueFilterOptions
     public string DataCenterFilter { get; set; } = string.Empty;
     public string WorldFilter { get; set; } = string.Empty;
     public HousingDistrict? DistrictFilter { get; set; }
+    public bool OnlyOutdoorLocations { get; set; }
     public bool OnlyWithAddress { get; set; }
     public bool OnlyOtherCategory { get; set; } = true;
     public bool OnlyReachableRegions { get; set; }

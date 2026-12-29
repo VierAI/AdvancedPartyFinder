@@ -34,6 +34,7 @@ public static class TextNormalizer
     {
         [0x2018] = "'", [0x2019] = "'", [0x201C] = "\"", [0x201D] = "\"",
         [0x2013] = "-", [0x2014] = "-", [0x2212] = "-",
+        [0x301C] = "~", [0xFF5E] = "~",
         [0x200B] = "", [0xFE0F] = "", [0xFE0E] = "",
     };
 
@@ -371,6 +372,26 @@ public static class TextNormalizer
             if (IsDisallowedControlOrBidi(cp))
                 continue;
 
+            // 0. Context-sensitive geometric shape-as-letter decoding (e.g. △P◯CRYPH△-X -> APOCRYPHA-X)
+            if (TryDecodeAdjacentShapeAsLetter(runes, i, out var shapeLetter))
+            {
+                hadStylized = true;
+                if (!IsMidWordMixedStylizedRun(i))
+                {
+                    MarkBoxedStartBoundary();
+                    sb.Append(shapeLetter);
+                    FlushPendingConnectorIntoBoxed();
+                    currentBoxed.Append(shapeLetter);
+                }
+                else
+                {
+                    FlushBoxed();
+                    sb.Append(shapeLetter);
+                    AppendGapText(shapeLetter);
+                }
+                continue;
+            }
+
             // 1. FFXIV Private Use Area (SeIconChar)
             if (cp is >= 0xE000 and <= 0xF8FF)
             {
@@ -540,6 +561,39 @@ public static class TextNormalizer
     }
 
     public static string NormalizeToPlain(string? input) => Normalize(input).NormalizedText;
+
+    internal static bool TryDecodeAdjacentShapeAsLetter(ReadOnlySpan<Rune> runes, int index, out string letter)
+    {
+        letter = runes[index].Value switch
+        {
+            // SeIconChar.Triangle (0xE04D) + Unicode △ / ▲ / Δ / ∆ / Λ -> "A" when attached to a letter
+            0xE04D or 0x25B3 or 0x25B2 or 0x0394 or 0x2206 or 0x039B => "A",
+            // SeIconChar.Circle (0xE04A) + Unicode ◯ / ○ -> "O" when attached to a letter
+            0xE04A or 0x25EF or 0x25CB => "O",
+            _ => string.Empty,
+        };
+
+        if (letter.Length == 0)
+            return false;
+
+        var prevAttached = index > 0 && IsLetterOrShapeWordNeighbor(runes[index - 1]);
+        var nextAttached = index + 1 < runes.Length && IsLetterOrShapeWordNeighbor(runes[index + 1]);
+        return prevAttached || nextAttached;
+    }
+
+    private static bool IsLetterOrShapeWordNeighbor(Rune r)
+    {
+        var cp = r.Value;
+        if (Rune.IsLetter(r))
+            return true;
+        if (cp is >= 0xE071 and <= 0xE08A)
+            return true;
+        if (TryDecodeEnclosedUnicode(cp, out var enc, out _) && enc.Length == 1 && char.IsLetter(enc[0]))
+            return true;
+        if (SmallCapsLetters.ContainsKey(cp))
+            return true;
+        return false;
+    }
 
     private static bool TryDecodeFfxivPua(int cp, out string decoded, out bool isBoxedText)
     {

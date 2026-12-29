@@ -1,3 +1,4 @@
+using System.Net.Http;
 using Dalamud.Game.Command;
 using Dalamud.Interface.Windowing;
 using Dalamud.Plugin;
@@ -19,9 +20,14 @@ public sealed class Plugin : IDalamudPlugin
     private readonly List<string> registeredCommands = [];
 
     private readonly Configuration config;
+    private readonly SocketsHttpHandler sharedPublicHttpHandler;
     private readonly PartyFinderScanner scanner;
     private readonly ApfEncoderService encoderService;
+    private readonly WebVenueDirectoryService webDirectoryService;
+    private readonly VenueBannerCache bannerCache;
+    private readonly VenueWebsiteSyncScraper websiteSyncScraper;
     private readonly LifestreamBridge lifestream;
+    private readonly ApfIpcProvider ipcProvider;
 
     private readonly WindowSystem windowSystem = new("AdvancedPartyFinder");
     private readonly MainWindow mainWindow;
@@ -64,35 +70,43 @@ public sealed class Plugin : IDalamudPlugin
             config,
             () => config.AutoScanOnOpen && (mainWinRef?.IsOpen ?? false),
             gameInterop);
+        this.sharedPublicHttpHandler = PublicHttpClientFactory.CreatePinnedPublicHandler();
         this.encoderService = new ApfEncoderService(pluginInterface, config, log);
-        this.lifestream = new LifestreamBridge(pluginInterface, chatGui, log);
-
-        NativeStyledPfButton? pillButton = null;
+        this.webDirectoryService = new WebVenueDirectoryService(sharedPublicHttpHandler, config, log);
+        this.bannerCache = new VenueBannerCache(sharedPublicHttpHandler, textureProvider, log);
+        this.websiteSyncScraper = new VenueWebsiteSyncScraper(sharedPublicHttpHandler, log);
+        this.lifestream = new LifestreamBridge(pluginInterface, framework, objectTable, condition, chatGui, log);
+        this.ipcProvider = new ApfIpcProvider(pluginInterface, log);
 
         this.settingsWindow = new SettingsWindow(
             config,
             SaveConfig,
             () => mainWindow?.NotifyConfigChanged(),
-            encoderService);
+            encoderService,
+            webDirectoryService);
 
         this.mainWindow = new MainWindow(
+            pluginInterface.UiBuilder,
             scanner,
             encoderService,
+            webDirectoryService,
+            bannerCache,
+            websiteSyncScraper,
             lifestream,
+            settingsWindow,
             config,
             SaveConfig,
-            () => settingsWindow.IsOpen = true,
             () => playerState.HomeWorld.ValueNullable?.Name.ExtractText() ?? string.Empty);
         mainWinRef = this.mainWindow;
 
-        pillButton = new NativeStyledPfButton(
+
+        this.nativePfButton = new NativeStyledPfButton(
             gameGui,
             textureProvider,
             pluginInterface.UiBuilder.FontAtlas,
             scanner,
             config,
             () => mainWindow.IsOpen = !mainWindow.IsOpen);
-        this.nativePfButton = pillButton;
 
         windowSystem.AddWindow(mainWindow);
         windowSystem.AddWindow(settingsWindow);
@@ -123,9 +137,16 @@ public sealed class Plugin : IDalamudPlugin
         registeredCommands.Clear();
 
         windowSystem.RemoveAllWindows();
+        mainWindow.Dispose();
         nativePfButton.Dispose();
+        lifestream.Dispose();
+        websiteSyncScraper.Dispose();
+        bannerCache.Dispose();
+        webDirectoryService.Dispose();
+        sharedPublicHttpHandler.Dispose();
         encoderService.Dispose();
         scanner.Dispose();
+        ipcProvider.Dispose();
     }
 
     private void TryAddCommand(string command, CommandInfo info)
@@ -152,7 +173,8 @@ public sealed class Plugin : IDalamudPlugin
                 break;
             case "settings":
             case "config":
-                settingsWindow.IsOpen = !settingsWindow.IsOpen;
+                mainWindow.IsOpen = true;
+                mainWindow.ToggleSettingsOverlay();
                 break;
             default:
                 mainWindow.IsOpen = !mainWindow.IsOpen;
@@ -162,6 +184,10 @@ public sealed class Plugin : IDalamudPlugin
 
     private void DrawUi() => windowSystem.Draw();
     private void OpenMainUi() => mainWindow.IsOpen = true;
-    private void OpenConfigUi() => settingsWindow.IsOpen = true;
+    private void OpenConfigUi()
+    {
+        mainWindow.IsOpen = true;
+        mainWindow.OpenSettingsOverlay();
+    }
     private void SaveConfig() => pluginInterface.SavePluginConfig(config);
 }
